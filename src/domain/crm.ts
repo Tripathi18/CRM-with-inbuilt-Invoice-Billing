@@ -124,6 +124,7 @@ export interface Deal {
   currencyCode: string;
   probabilityPct: number;
   expectedCloseDate: string;
+  lostReason?: string;
   linkedQuoteId?: string;
   linkedQuoteNumber?: string;
   linkedInvoiceId?: string;
@@ -183,6 +184,7 @@ export const DEAL_STAGES: { id: DealStage; label: string; color: string; prob: n
   { id: 'proposal', label: 'Proposal', color: '#00A39B', prob: 65 },
   { id: 'negotiation', label: 'Negotiation', color: '#D97706', prob: 80 },
   { id: 'won', label: 'Won', color: '#059669', prob: 100 },
+  { id: 'lost', label: 'Lost', color: '#94A3B8', prob: 0 },
 ];
 
 export const LEAD_SOURCE_META: Record<

@@ -180,6 +180,7 @@ interface AppContextValue {
   createDealFromLead: (leadId: string) => Deal | null;
   createDeal: (input: {
     title: string;
+    clientId?: string;
     accountName: string;
     contactName: string;
     contactEmail: string;
@@ -187,6 +188,7 @@ interface AppContextValue {
     valueInr: number;
     stage: DealStage;
   }) => Deal | null;
+  updateDeal: (dealId: string, patch: Partial<Pick<Deal, 'title' | 'valueInr' | 'expectedCloseDate' | 'lostReason' | 'revenueStream'>>) => void;
   moveDealStage: (dealId: string, nextStage: DealStage) => void;
   addDealNote: (dealId: string, note: string) => void;
   createQuoteFromDeal: (dealId: string) => BillingDocument | null;
@@ -580,6 +582,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         db.preferences.numbering.nextInvoiceSeq,
         issueDate,
       );
+      const resolvedDealId =
+        quote.dealId ||
+        db.deals.find((dl) => dl.linkedQuoteId === quote.id)?.id;
       const invoice: BillingDocument = {
         ...quote,
         id: generateId('inv'),
@@ -595,30 +600,79 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           ...quote.style,
           showUpiQr: quote.currencyCode === 'INR',
         },
+        dealId: resolvedDealId,
         convertedFromQuoteId: quote.id,
         convertedFromQuoteNumber: quote.number,
         createdAt: now,
         updatedAt: now,
       };
 
-      setDb((prev) => ({
-        ...prev,
-        documents: [
-          invoice,
-          ...prev.documents.map((d) =>
-            d.id === quote.id
-              ? { ...d, status: 'accepted' as DocumentStatus, convertedToInvoiceId: invoice.id, updatedAt: now }
-              : d,
-          ),
-        ],
-        preferences: {
-          ...prev.preferences,
-          numbering: {
-            ...prev.preferences.numbering,
-            nextInvoiceSeq: prev.preferences.numbering.nextInvoiceSeq + 1,
+      setDb((prev) => {
+        const linkedDealId =
+          resolvedDealId ||
+          prev.deals.find((dl) => dl.linkedQuoteId === quote.id)?.id;
+
+        const nextDeals = linkedDealId
+          ? prev.deals.map((dl) =>
+              dl.id === linkedDealId
+                ? {
+                    ...dl,
+                    stage: 'won' as DealStage,
+                    probabilityPct: 100,
+                    linkedInvoiceId: invoice.id,
+                    linkedInvoiceNumber: invoice.number,
+                    updatedAt: now,
+                    activities: [
+                      {
+                        id: generateId('act'),
+                        type: 'invoice_created' as const,
+                        message: `Quote ${quote.number} accepted → Invoice ${invoice.number} auto-created (Deal marked Won).`,
+                        actorName: currentUser?.name || 'Automation Engine',
+                        timestamp: now,
+                      },
+                      ...dl.activities,
+                    ],
+                  }
+                : dl,
+            )
+          : prev.deals;
+
+        const nextRuns = linkedDealId
+          ? [
+              {
+                id: generateId('run'),
+                ruleId: 'rule_quote_invoice',
+                ruleName: 'Auto-Convert Accepted Quote → Invoice',
+                entityLabel: `${quote.number} → ${invoice.number}`,
+                status: 'succeeded' as const,
+                detail: 'Created sequential invoice & moved linked CRM Deal to Won.',
+                executedAt: now,
+              },
+              ...prev.automationRuns,
+            ]
+          : prev.automationRuns;
+
+        return {
+          ...prev,
+          deals: nextDeals,
+          automationRuns: nextRuns,
+          documents: [
+            invoice,
+            ...prev.documents.map((d) =>
+              d.id === quote.id
+                ? { ...d, status: 'accepted' as DocumentStatus, convertedToInvoiceId: invoice.id, updatedAt: now }
+                : d,
+            ),
+          ],
+          preferences: {
+            ...prev.preferences,
+            numbering: {
+              ...prev.preferences.numbering,
+              nextInvoiceSeq: prev.preferences.numbering.nextInvoiceSeq + 1,
+            },
           },
-        },
-      }));
+        };
+      });
 
       setActiveNavState('invoices');
       setEditingDocId(invoice.id);
@@ -629,7 +683,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       });
       return invoice;
     },
-    [db.documents, db.preferences.defaultInvoiceTerms, db.preferences.numbering, pushToast],
+    [currentUser?.name, db.documents, db.preferences.defaultInvoiceTerms, db.preferences.numbering, pushToast],
   );
 
   const setDocumentStatus = useCallback(
@@ -648,25 +702,55 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const recordPayment = useCallback(
     (docId: string, payment: Omit<PaymentRecord, 'id'>) => {
       const record: PaymentRecord = { ...payment, id: generateId('pay') };
-      setDb((prev) => ({
-        ...prev,
-        documents: prev.documents.map((d) => {
+      setDb((prev) => {
+        const targetDoc = prev.documents.find((d) => d.id === docId);
+        let settledStatus: DocumentStatus = 'partial';
+        const nextDocs = prev.documents.map((d) => {
           if (d.id !== docId) return d;
           const nextPayments = [...(d.payments || []), record];
           const nextDoc = { ...d, payments: nextPayments, updatedAt: new Date().toISOString() };
           const totals = calculateDocumentTotals(nextDoc);
-          const nextStatus: DocumentStatus =
+          settledStatus =
             totals.totalPaid >= totals.grandTotal - 0.009 ? 'paid' : 'partial';
-          return { ...nextDoc, status: nextStatus };
-        }),
-      }));
+          return { ...nextDoc, status: settledStatus };
+        });
+
+        const linkedDealId =
+          targetDoc?.dealId ||
+          prev.deals.find((dl) => dl.linkedInvoiceId === docId)?.id;
+
+        const nextDeals = linkedDealId
+          ? prev.deals.map((dl) =>
+              dl.id === linkedDealId
+                ? {
+                    ...dl,
+                    stage: settledStatus === 'paid' ? ('won' as DealStage) : dl.stage,
+                    probabilityPct: settledStatus === 'paid' ? 100 : dl.probabilityPct,
+                    updatedAt: new Date().toISOString(),
+                    activities: [
+                      {
+                        id: generateId('act'),
+                        type: 'invoice_created' as const,
+                        message: `Payment of ${targetDoc?.currencyCode || 'INR'} ${payment.amount.toLocaleString('en-IN')} recorded on ${targetDoc?.number || 'invoice'} (${settledStatus.toUpperCase()}).`,
+                        actorName: currentUser?.name || 'Finance',
+                        timestamp: new Date().toISOString(),
+                      },
+                      ...dl.activities,
+                    ],
+                  }
+                : dl,
+            )
+          : prev.deals;
+
+        return { ...prev, documents: nextDocs, deals: nextDeals };
+      });
       pushToast({
         type: 'success',
         title: 'Payment recorded',
         description: `Added payment on ${payment.date}.`,
       });
     },
-    [pushToast],
+    [currentUser?.name, pushToast],
   );
 
   const deletePayment = useCallback(
@@ -1411,6 +1495,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         notes: db.preferences.defaultInvoiceNotes,
         terms: db.preferences.defaultQuoteTerms,
         style: { ...db.preferences.defaultStyle, showUpiQr: false },
+        dealId: deal.id,
         revenueStream: deal.revenueStream,
         purchaseChannel: 'manual',
         createdByUserId: currentUser?.id ?? deal.ownerUserId,
@@ -1786,6 +1871,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const createDeal = useCallback(
     (input: {
       title: string;
+      clientId?: string;
       accountName: string;
       contactName: string;
       contactEmail: string;
@@ -1799,6 +1885,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const deal: Deal = {
         id: generateId('dl'),
         title: input.title,
+        clientId: input.clientId,
         accountName: input.accountName,
         contactName: input.contactName,
         contactEmail: input.contactEmail,
@@ -1827,6 +1914,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return deal;
     },
     [currentUser, pushToast],
+  );
+
+  const updateDeal = useCallback(
+    (
+      dealId: string,
+      patch: Partial<Pick<Deal, 'title' | 'valueInr' | 'expectedCloseDate' | 'lostReason' | 'revenueStream'>>,
+    ) => {
+      setDb((prev) => ({
+        ...prev,
+        deals: prev.deals.map((d) =>
+          d.id === dealId ? { ...d, ...patch, updatedAt: new Date().toISOString() } : d,
+        ),
+      }));
+      pushToast({ type: 'success', title: 'Deal details updated' });
+    },
+    [pushToast],
   );
 
   const moveDealStage = useCallback(
@@ -2073,6 +2176,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       ingestLeadQuick,
       createDealFromLead,
       createDeal,
+      updateDeal,
       moveDealStage,
       addDealNote,
       createQuoteFromDeal,
@@ -2141,6 +2245,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       ingestLeadQuick,
       createDealFromLead,
       createDeal,
+      updateDeal,
       moveDealStage,
       addDealNote,
       createQuoteFromDeal,

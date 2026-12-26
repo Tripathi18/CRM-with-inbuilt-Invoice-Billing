@@ -535,6 +535,11 @@ export const SEED_CLIENTS: Client[] = [
     defaultCurrency: 'INR',
     paymentTermsDays: 15,
     notes: 'Enterprise fintech client — monthly engineering retainer & sprints.',
+    domain: 'vervepay.in',
+    industry: 'Fintech',
+    employeeBand: '51-200',
+    techStack: ['React', 'Node.js', 'PostgreSQL', 'AWS'],
+    ownerUserId: 'usr_vpsales_01',
     createdAt: '2026-09-12T10:00:00Z',
     updatedAt: '2026-11-20T10:00:00Z',
   },
@@ -557,6 +562,11 @@ export const SEED_CLIENTS: Client[] = [
     defaultCurrency: 'USD',
     paymentTermsDays: 30,
     notes: 'Zero-rated export of software engineering services (USD wire).',
+    domain: 'nordicflow.io',
+    industry: 'SaaS & AI',
+    employeeBand: '51-200',
+    techStack: ['TypeScript', 'Python', 'Kubernetes', 'GCP'],
+    ownerUserId: 'usr_subadmin_01',
     createdAt: '2026-08-05T10:00:00Z',
     updatedAt: '2026-11-15T10:00:00Z',
   },
@@ -579,6 +589,13 @@ export const SEED_CLIENTS: Client[] = [
     defaultCurrency: 'INR',
     paymentTermsDays: 15,
     notes: 'Inter-state supply (Delhi -> Karnataka, IGST 18%).',
+    domain: 'kovaicommerce.in',
+    industry: 'E-commerce',
+    employeeBand: '11-50',
+    techStack: ['Next.js', 'Stripe', 'Redis'],
+    gmbRating: 4.6,
+    gmbReviewCount: 52,
+    ownerUserId: 'usr_mgr_01',
     createdAt: '2026-10-01T10:00:00Z',
     updatedAt: '2026-12-01T10:00:00Z',
   },
@@ -601,6 +618,13 @@ export const SEED_CLIENTS: Client[] = [
     defaultCurrency: 'INR',
     paymentTermsDays: 30,
     notes: 'Android + cloud patient portal build.',
+    domain: 'carebridgediag.in',
+    industry: 'Healthcare',
+    employeeBand: '51-200',
+    techStack: ['Kotlin', 'Firebase', 'AWS'],
+    gmbRating: 4.8,
+    gmbReviewCount: 118,
+    ownerUserId: 'usr_srsales_01',
     createdAt: '2026-10-18T10:00:00Z',
     updatedAt: '2026-12-05T10:00:00Z',
   },
@@ -1474,11 +1498,17 @@ export function annotateSeedDocumentOwners(docs: BillingDocument[]): BillingDocu
     doc_inv_sub_kr2: 'usr_srsales_01',
   };
 
+  const dealMap: Record<string, string> = {
+    doc_inv_001: 'dl_005',
+    doc_qt_001: 'dl_004',
+  };
+
   return docs.map((doc) => {
     const ownerId = doc.createdByUserId || ownerMap[doc.id] || 'usr_admin_01';
     const user = SEED_TEAM_USERS.find((u) => u.id === ownerId) || SEED_TEAM_USERS[0];
     return {
       ...doc,
+      dealId: doc.dealId ?? dealMap[doc.id],
       createdByUserId: user.id,
       createdByName: user.name,
       createdByRole: user.roleId,

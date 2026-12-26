@@ -9,13 +9,14 @@ import {
   KeyRound,
   MailCheck,
   Monitor,
+  Radar,
   Settings,
   ShieldCheck,
   Smartphone,
   Target,
   Users,
 } from 'lucide-react';
-import { canAccessDocument } from '../../domain/auth';
+import { canAccessDocument, canViewUserData } from '../../domain/auth';
 import {
   calculateDocumentTotals,
   formatCurrency,
@@ -150,19 +151,43 @@ export const DashboardView: React.FC = () => {
         : db.tasks.filter((t) => visibleIds.has(t.assigneeUserId));
     const myTasks = db.tasks.filter((t) => t.assigneeUserId === currentUser?.id);
 
-    const stageSum = (stage: string) => {
-      const list = visibleTasks.filter((t) => t.stage === stage);
+    const visibleDeals =
+      roleId === 'admin'
+        ? db.deals
+        : db.deals.filter((dl) => canViewUserData(currentUser, dl.ownerUserId, db.users));
+
+    const dealStageSum = (stages: string[]) => {
+      const list = visibleDeals.filter((dl) => stages.includes(dl.stage));
       return {
         count: list.length,
-        value: list.reduce((s, t) => s + (t.dealValueInr || 0), 0),
+        value: list.reduce((s, dl) => s + dl.valueInr, 0),
       };
     };
-    const funnelStages = [
-      { label: 'Leads', ...stageSum('lead'), color: '#64748B' },
-      { label: 'Proposal', ...stageSum('proposal'), color: '#6D28D9' },
-      { label: 'Negotiation', ...stageSum('negotiation'), color: '#2563EB' },
-      { label: 'Closing', ...stageSum('closing'), color: '#00A39B' },
-    ];
+
+    const funnelStages =
+      visibleDeals.length > 0
+        ? [
+            { label: 'Qualified', ...dealStageSum(['new_lead', 'qualified', 'discovery']), color: '#64748B' },
+            { label: 'Proposal', ...dealStageSum(['proposal']), color: '#6D28D9' },
+            { label: 'Negotiation', ...dealStageSum(['negotiation']), color: '#2563EB' },
+            { label: 'Won', ...dealStageSum(['won']), color: '#00A39B' },
+          ]
+        : [
+            { label: 'Leads', count: visibleTasks.filter((t) => t.stage === 'lead').length, value: visibleTasks.filter((t) => t.stage === 'lead').reduce((s, t) => s + (t.dealValueInr || 0), 0), color: '#64748B' },
+            { label: 'Proposal', count: visibleTasks.filter((t) => t.stage === 'proposal').length, value: visibleTasks.filter((t) => t.stage === 'proposal').reduce((s, t) => s + (t.dealValueInr || 0), 0), color: '#6D28D9' },
+            { label: 'Negotiation', count: visibleTasks.filter((t) => t.stage === 'negotiation').length, value: visibleTasks.filter((t) => t.stage === 'negotiation').reduce((s, t) => s + (t.dealValueInr || 0), 0), color: '#2563EB' },
+            { label: 'Closing', count: visibleTasks.filter((t) => t.stage === 'closing').length, value: visibleTasks.filter((t) => t.stage === 'closing').reduce((s, t) => s + (t.dealValueInr || 0), 0), color: '#00A39B' },
+          ];
+
+    // Scraper Quota & Lead Velocity (zero-paid-LLM deterministic pipeline)
+    const MONTHLY_SCRAPER_QUOTA = 2000;
+    const totalLeads = db.leads.length;
+    const hotUnconverted = db.leads.filter((l) => l.leadScore >= 70 && l.status !== 'converted').length;
+    const verifiedLeads = db.leads.filter((l) => l.emailStatus === 'mx_valid' || l.emailStatus === 'smtp_verified').length;
+    const verifiedPct = totalLeads > 0 ? Math.round((verifiedLeads / totalLeads) * 100) : 0;
+    const scrapedCount = db.scrapingJobs.reduce((s, j) => s + j.totalScraped, 0);
+    const dedupedCount = db.scrapingJobs.reduce((s, j) => s + j.totalDeduped, 0);
+    const scraperQuotaPct = Math.min(100, Math.round((scrapedCount / MONTHLY_SCRAPER_QUOTA) * 100));
 
     // Real Quote-to-Cash Conversion Funnel (scoped currency + org visibility)
     const scopedQuotes = quotes.filter((q) => q.currencyCode === currency);
@@ -218,9 +243,20 @@ export const DashboardView: React.FC = () => {
       statusDonut,
       subPerf,
       visibleTasks,
+      visibleDeals,
       myTasks,
       funnelStages,
       conversionStages,
+      leadMetrics: {
+        totalLeads,
+        hotUnconverted,
+        verifiedPct,
+        scrapedCount,
+        dedupedCount,
+        scraperQuotaPct,
+        monthlyQuota: MONTHLY_SCRAPER_QUOTA,
+        jobCount: db.scrapingJobs.length,
+      },
       myBilled,
       myQuotesValue,
       myQuota,
@@ -230,7 +266,7 @@ export const DashboardView: React.FC = () => {
         .sort((a, b) => b.issueDate.localeCompare(a.issueDate) || b.updatedAt.localeCompare(a.updatedAt))
         .slice(0, 6),
     };
-  }, [currency, currentUser?.id, currentUser?.monthlyQuotaInr, db.documents, db.tasks, roleId, scopedDocs, subordinates]);
+  }, [currency, currentUser, db.deals, db.documents, db.leads, db.scrapingJobs, db.tasks, db.users, roleId, scopedDocs, subordinates]);
 
   const greetingHeader = (subtitle: string, accentBadge: string) => (
     <div className="flex flex-col justify-between gap-4 border-b border-slate-200/80 pb-5 sm:flex-row sm:items-end dark:border-zinc-800">
@@ -408,6 +444,78 @@ export const DashboardView: React.FC = () => {
     </div>
   );
 
+  const scraperQuotaCard = (
+    <div className="rounded-3xl border border-slate-200/85 bg-white p-5 shadow-xs dark:border-zinc-800 dark:bg-[#111114]">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="flex items-center gap-2.5">
+          <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-teal-50 text-[#00A39B] dark:bg-teal-950/60">
+            <Radar className="h-4.5 w-4.5" />
+          </div>
+          <div>
+            <h3 className="text-sm font-extrabold text-slate-900 dark:text-white">
+              Scraper Quota &amp; Lead Velocity
+            </h3>
+            <p className="text-[11px] text-slate-500 dark:text-zinc-400">
+              Deterministic Zero-LLM ingestion ({data.leadMetrics.jobCount} jobs run)
+            </p>
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={() => setActiveNav('leads')}
+          className="inline-flex items-center gap-1 rounded-xl border border-teal-200 bg-teal-50 px-3 py-1.5 text-[11px] font-bold text-teal-800 transition hover:bg-teal-100 dark:border-teal-900/60 dark:bg-teal-950/40 dark:text-teal-300"
+        >
+          Lead Finder
+          <ArrowUpRight className="h-3.5 w-3.5" />
+        </button>
+      </div>
+
+      <div className="mt-4">
+        <div className="mb-1.5 flex items-center justify-between text-[11px]">
+          <span className="font-semibold text-slate-600 dark:text-zinc-300">
+            Monthly Extraction Credits
+          </span>
+          <span className="tabular-nums font-mono font-bold text-slate-900 dark:text-white">
+            {data.leadMetrics.scrapedCount.toLocaleString('en-IN')} / {data.leadMetrics.monthlyQuota.toLocaleString('en-IN')} ({data.leadMetrics.scraperQuotaPct}%)
+          </span>
+        </div>
+        <div className="h-2.5 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-zinc-800">
+          <div
+            className="h-full rounded-full bg-gradient-to-r from-[#00A39B] to-emerald-500 transition-all duration-500"
+            style={{ width: `${data.leadMetrics.scraperQuotaPct}%` }}
+          />
+        </div>
+      </div>
+
+      <div className="mt-4 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+        <div className="rounded-xl bg-[#F6F7F4] p-2.5 dark:bg-zinc-900">
+          <p className="font-mono text-[9.5px] font-bold text-slate-400 uppercase">Total Leads</p>
+          <p className="tabular-nums mt-0.5 text-base font-extrabold text-slate-900 dark:text-white">
+            {data.leadMetrics.totalLeads}
+          </p>
+        </div>
+        <div className="rounded-xl bg-amber-50/80 p-2.5 dark:bg-amber-950/30">
+          <p className="font-mono text-[9.5px] font-bold text-amber-700 uppercase dark:text-amber-300">Hot Leads (70+)</p>
+          <p className="tabular-nums mt-0.5 text-base font-extrabold text-amber-800 dark:text-amber-200">
+            {data.leadMetrics.hotUnconverted}
+          </p>
+        </div>
+        <div className="rounded-xl bg-emerald-50/80 p-2.5 dark:bg-emerald-950/30">
+          <p className="font-mono text-[9.5px] font-bold text-emerald-700 uppercase dark:text-emerald-300">Verified MX</p>
+          <p className="tabular-nums mt-0.5 text-base font-extrabold text-emerald-800 dark:text-emerald-200">
+            {data.leadMetrics.verifiedPct}%
+          </p>
+        </div>
+        <div className="rounded-xl bg-indigo-50/80 p-2.5 dark:bg-indigo-950/30">
+          <p className="font-mono text-[9.5px] font-bold text-indigo-700 uppercase dark:text-indigo-300">Deduped</p>
+          <p className="tabular-nums mt-0.5 text-base font-extrabold text-indigo-800 dark:text-indigo-200">
+            {data.leadMetrics.dedupedCount}
+          </p>
+        </div>
+      </div>
+    </div>
+  );
+
   /* ===================== 1. ADMIN CONTROL CENTER ===================== */
   if (roleId === 'admin') {
     return (
@@ -512,15 +620,15 @@ export const DashboardView: React.FC = () => {
                   Active Deal Pipeline Funnel
                 </h3>
                 <p className="text-xs text-slate-500">
-                  All {data.visibleTasks.length} active deals &amp; tasks across the entire organization
+                  All {data.visibleDeals.length} active CRM deals across the entire organization
                 </p>
               </div>
               <button
                 type="button"
-                onClick={() => setActiveNav('subordinates')}
+                onClick={() => setActiveNav('pipeline')}
                 className="shrink-0 text-xs font-bold text-[#00A39B] hover:underline"
               >
-                Manage →
+                Pipeline →
               </button>
             </div>
             <PipelineFunnel stages={data.funnelStages} currency="INR" />
@@ -543,6 +651,8 @@ export const DashboardView: React.FC = () => {
             <PipelineFunnel stages={data.conversionStages} currency={currency} />
           </div>
         </div>
+
+        {scraperQuotaCard}
 
         <div className="grid grid-cols-1 gap-5 xl:grid-cols-12">
           <div className="xl:col-span-8">{recentDocsCard}</div>
@@ -620,6 +730,8 @@ export const DashboardView: React.FC = () => {
             <StatusDonut data={data.statusDonut} isDark={isDark} centerValue={scopedDocs.length} centerLabel="Docs" />
           </div>
         </div>
+
+        {scraperQuotaCard}
 
         <div className="grid grid-cols-1 gap-5 xl:grid-cols-12">
           <div className="xl:col-span-8">{recentDocsCard}</div>
@@ -703,6 +815,8 @@ export const DashboardView: React.FC = () => {
             <PipelineFunnel stages={data.funnelStages} />
           </div>
         </div>
+
+        {scraperQuotaCard}
 
         <div className="grid grid-cols-1 gap-5 xl:grid-cols-12">
           <div className="xl:col-span-8">{recentDocsCard}</div>

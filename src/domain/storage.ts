@@ -54,15 +54,49 @@ export function loadDatabase(): AppDatabase {
           })
         : fallback.users;
 
-    const finalDocs = (parsed.schemaVersion ?? 1) < 4
+    const existingDeals = Array.isArray(parsed.deals) ? parsed.deals : fallback.deals;
+
+    const annotatedDocs = (parsed.schemaVersion ?? 1) < 6
       ? annotateSeedDocumentOwners(mergedDocs)
       : mergedDocs;
+
+    // Backfill dealId onto any doc referenced by a Deal's linkedQuoteId / linkedInvoiceId
+    const finalDocs = annotatedDocs.map((doc) => {
+      if (doc.dealId) return doc;
+      const linked = existingDeals.find(
+        (dl) =>
+          dl.linkedQuoteId === doc.id ||
+          dl.linkedInvoiceId === doc.id ||
+          (doc.convertedFromQuoteId && dl.linkedQuoteId === doc.convertedFromQuoteId),
+      );
+      return linked ? { ...doc, dealId: linked.id } : doc;
+    });
+
+    // Idempotently backfill Phase 2 360° firmographics onto seeded clients without overwriting user edits
+    const rawClients = Array.isArray(parsed.clients) ? parsed.clients : [];
+    const finalClients = rawClients.map((c) => {
+      const seedClient = fallback.clients.find(
+        (sc) => sc.id === c.id || sc.name.trim().toLowerCase() === c.name.trim().toLowerCase(),
+      );
+      if (!seedClient) return c;
+      if (c.domain && c.industry && c.techStack?.length) return c;
+      return {
+        ...c,
+        domain: c.domain || seedClient.domain,
+        industry: c.industry || seedClient.industry,
+        employeeBand: c.employeeBand || seedClient.employeeBand,
+        techStack: c.techStack?.length ? c.techStack : seedClient.techStack,
+        gmbRating: c.gmbRating ?? seedClient.gmbRating,
+        gmbReviewCount: c.gmbReviewCount ?? seedClient.gmbReviewCount,
+        ownerUserId: c.ownerUserId || seedClient.ownerUserId,
+      };
+    });
 
     return {
       schemaVersion: SCHEMA_VERSION,
       company: { ...fallback.company, ...parsed.company },
       banks: Array.isArray(parsed.banks) ? parsed.banks : fallback.banks,
-      clients: Array.isArray(parsed.clients) ? parsed.clients : [],
+      clients: finalClients,
       catalog: Array.isArray(parsed.catalog) ? parsed.catalog : [],
       products:
         Array.isArray(parsed.products) && parsed.products.length > 0

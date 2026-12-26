@@ -9,6 +9,7 @@ import {
   Download,
   Eye,
   FileText,
+  KanbanSquare,
   Palette,
   Plus,
   Printer,
@@ -67,6 +68,7 @@ export const DocumentEditor: React.FC<DocumentEditorProps> = ({ docId }) => {
     currentRole,
     can,
     closeDocumentEditor,
+    setActiveNav,
     updateDocument,
     duplicateDocument,
     convertQuoteToInvoice,
@@ -76,6 +78,21 @@ export const DocumentEditor: React.FC<DocumentEditorProps> = ({ docId }) => {
   } = useApp();
 
   const doc = db.documents.find((d) => d.id === docId) ?? null;
+  const linkedDeal = useMemo(() => {
+    if (!doc) return null;
+    if (doc.dealId) {
+      const direct = db.deals.find((dl) => dl.id === doc.dealId);
+      if (direct) return direct;
+    }
+    return (
+      db.deals.find(
+        (dl) =>
+          dl.linkedQuoteId === doc.id ||
+          dl.linkedInvoiceId === doc.id ||
+          (Boolean(doc.convertedFromQuoteId) && dl.linkedQuoteId === doc.convertedFromQuoteId),
+      ) ?? null
+    );
+  }, [db.deals, doc]);
   const [tab, setTab] = useState<EditorTab>('details');
   const [zoom, setZoom] = useState<number>(0.76);
   const [exporting, setExporting] = useState(false);
@@ -325,11 +342,25 @@ export const DocumentEditor: React.FC<DocumentEditorProps> = ({ docId }) => {
             Back
           </button>
           <div className="min-w-0">
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <span className="truncate font-mono text-sm font-bold text-slate-900 dark:text-white">
                 {doc.number}
               </span>
               <StatusBadge status={effectiveStatus} />
+              {linkedDeal && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    closeDocumentEditor();
+                    setActiveNav('pipeline');
+                  }}
+                  title={`Open CRM Deal: ${linkedDeal.title}`}
+                  className="inline-flex items-center gap-1 rounded-full bg-indigo-50 px-2.5 py-0.5 text-[10px] font-bold text-indigo-700 transition hover:bg-indigo-100 dark:bg-indigo-950/60 dark:text-indigo-300"
+                >
+                  <KanbanSquare className="h-3 w-3" />
+                  Deal: {linkedDeal.accountName}
+                </button>
+              )}
             </div>
             <p className="hidden items-center gap-1.5 text-[11px] text-emerald-600 sm:flex dark:text-emerald-400">
               <Check className="h-3 w-3" />

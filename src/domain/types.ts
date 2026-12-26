@@ -240,6 +240,15 @@ export interface Client {
   defaultCurrency: string;
   paymentTermsDays: number;
   notes: string;
+  // Phase 2: 360° Account & Firmographic Metadata
+  domain?: string;
+  industry?: string;
+  employeeBand?: string;
+  techStack?: string[];
+  gmbRating?: number;
+  gmbReviewCount?: number;
+  missingWebsite?: boolean;
+  ownerUserId?: string;
   // Ownership, RBAC Attribution & Approvals
   createdByUserId?: string;
   createdByName?: string;
@@ -353,6 +362,7 @@ export interface BillingDocument {
   style: DocumentStyleConfig;
 
   // Traceability
+  dealId?: string;
   convertedFromQuoteId?: string;
   convertedFromQuoteNumber?: string;
   convertedToInvoiceId?: string;

@@ -1,6 +1,6 @@
 import type { CurrencyConfig, DocumentStyleConfig, IndianState } from './types';
 
-export const SCHEMA_VERSION = 5;
+export const SCHEMA_VERSION = 6;
 export const STORAGE_KEY = 'pathixo_billing_db_v1';
 export const SESSION_KEY = 'pathixo_session_user_id_v2';
 
