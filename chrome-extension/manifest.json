@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "Pathixo GMB Lead Capture",
+  "version": "1.0.0",
+  "description": "Capture Google Business Profile listings directly into Pathixo Revenue OS (zero LLM).",
+  "permissions": ["activeTab", "storage"],
+  "host_permissions": ["https://www.google.com/maps/*", "https://api.pathixo.com/*"],
+  "content_scripts": [
+    {
+      "matches": ["https://www.google.com/maps/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}
