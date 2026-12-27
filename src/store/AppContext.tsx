@@ -23,9 +23,12 @@ import {
   type Deal,
   type DealStage,
   type Lead,
+  type LeadSource,
   type OutboxMessage,
   type ScrapingJob,
 } from '../domain/crm';
+import type { MappedPreviewRow } from '../domain/leadPortability';
+import type { LiveLeadPayload } from '../domain/liveStream';
 import { calculateDocumentTotals, resolveGstSupplyType } from '../domain/calculations';
 import { SESSION_KEY } from '../domain/constants';
 import { addDaysISO, generateId, todayISO } from '../domain/id';
@@ -177,6 +180,14 @@ interface AppContextValue {
     gmbRating?: number;
     gmbReviewCount?: number;
   }) => void;
+  ingestStreamedLead: (payload: LiveLeadPayload, jobId?: string) => void;
+  importMappedLeads: (
+    rows: MappedPreviewRow[],
+    source: LeadSource,
+    sourceTag: string,
+    skipDuplicates: boolean,
+  ) => void;
+  recordScrapingJobSummary: (job: ScrapingJob) => void;
   createDealFromLead: (leadId: string) => Deal | null;
   createDeal: (input: {
     title: string;
@@ -1748,6 +1759,266 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [currentUser, pushToast],
   );
 
+  const ingestStreamedLead = useCallback(
+    (payload: LiveLeadPayload, jobId?: string) => {
+      const now = new Date().toISOString();
+      const rawWebsite = (payload.website || '').trim();
+      const missingWebsite =
+        payload.missingWebsite ?? (!rawWebsite || /facebook\.com|instagram\.com|linktr\.ee/i.test(rawWebsite));
+      const email = (payload.email || '').trim();
+      const phone = (payload.phone || '').trim();
+      const emailStatus =
+        payload.emailStatus || (email && isValidEmailSyntax(email) ? 'syntax_ok' : 'unverified');
+      const phoneValid = payload.phoneValid ?? phone.replace(/\D/g, '').length >= 8;
+
+      setDb((prev) => {
+        const reps = prev.users.filter(
+          (u) => ['sales_executive', 'senior_sales', 'sales_intern'].includes(u.roleId) && u.isActive,
+        );
+        const { owner, nextCursor } = pickRoundRobinOwner(reps, prev.roundRobinCursor);
+        const scored = scoreLeadDeterministic({
+          missingWebsite,
+          gmbReviewCount: payload.gmbReviewCount,
+          gmbRating: payload.gmbRating,
+          emailStatus,
+          phoneValid,
+          industry: payload.industry,
+          jobTitle: payload.jobTitle,
+        });
+
+        const candidate: Lead = {
+          id: generateId('ld'),
+          source: payload.source,
+          scrapingJobId: jobId,
+          sourceTag: payload.sourceTag,
+          ownerUserId: owner?.id ?? currentUser?.id,
+          ownerName: owner?.name ?? currentUser?.name,
+          companyName: payload.companyName.trim(),
+          contactName: (payload.contactName || '').trim(),
+          jobTitle: (payload.jobTitle || '').trim(),
+          industry: (payload.industry || 'Local Business').trim(),
+          employeeBand: (payload.employeeBand || '').trim(),
+          email,
+          phone,
+          website: rawWebsite,
+          domain: payload.domain || normalizeDomain(rawWebsite),
+          linkedinUrl: (payload.linkedinUrl || '').trim(),
+          city: (payload.city || '').trim(),
+          stateName: (payload.stateName || '').trim(),
+          stateCode: (payload.stateCode || '').trim(),
+          country: (payload.country || 'India').trim(),
+          address: (payload.address || '').trim(),
+          techStack: [],
+          gmbPlaceId: payload.gmbPlaceId,
+          gmbCategory: payload.gmbCategory,
+          gmbRating: payload.gmbRating,
+          gmbReviewCount: payload.gmbReviewCount,
+          missingWebsite,
+          dedupFingerprint: computeDedupFingerprint({
+            gmbPlaceId: payload.gmbPlaceId,
+            email,
+            domain: payload.domain || rawWebsite,
+            companyName: payload.companyName,
+            city: payload.city,
+          }),
+          emailStatus,
+          phoneValid,
+          leadScore: scored.score,
+          scoreReasons: scored.reasons,
+          status: 'enriched',
+          doNotContact: false,
+          createdAt: now,
+          updatedAt: now,
+        };
+
+        const { merged, addedCount, dedupedCount } = deduplicateIncomingLeads(prev.leads, [candidate]);
+        const nextOutbox: OutboxMessage[] =
+          addedCount > 0 && candidate.leadScore >= 70 && candidate.email
+            ? [
+                {
+                  id: generateId('obx'),
+                  leadId: candidate.id,
+                  recipientName: candidate.contactName || candidate.companyName,
+                  recipientEmail: candidate.email,
+                  companyName: candidate.companyName,
+                  channel: 'email',
+                  stepLabel: 'Step 1 · Auto-Queued Outreach (Live)',
+                  subject: renderOutreachTemplate(
+                    candidate.missingWebsite
+                      ? 'Helping {{company}} capture more online leads in {{city}}'
+                      : 'Quick growth idea for {{company}}',
+                    candidate,
+                    candidate.ownerName || 'Pathixo Team',
+                  ),
+                  body: renderOutreachTemplate(
+                    'Hi {{firstName}},\n\nI discovered {{company}} in {{city}} and wanted to share a tailored idea from Pathixo Private Limited.\n\nWould a quick 5-minute walkthrough help?\n\nBest,\n{{senderName}}\nPathixo Private Limited',
+                    candidate,
+                    candidate.ownerName || 'Pathixo Team',
+                  ),
+                  status: 'pending_approval',
+                  ownerName: candidate.ownerName || 'Sales Team',
+                  createdAt: now,
+                },
+                ...prev.outbox,
+              ]
+            : prev.outbox;
+
+        return {
+          ...prev,
+          leads: merged,
+          outbox: nextOutbox,
+          roundRobinCursor: addedCount > 0 ? nextCursor : prev.roundRobinCursor,
+          scrapingJobs: jobId
+            ? prev.scrapingJobs.map((j) =>
+                j.id === jobId
+                  ? {
+                      ...j,
+                      totalScraped: j.totalScraped + 1,
+                      totalDeduped: j.totalDeduped + dedupedCount,
+                      totalVerified:
+                        j.totalVerified +
+                        (addedCount > 0 && (emailStatus === 'mx_valid' || emailStatus === 'smtp_verified') ? 1 : 0),
+                    }
+                  : j,
+              )
+            : prev.scrapingJobs,
+        };
+      });
+    },
+    [currentUser],
+  );
+
+  const importMappedLeads = useCallback(
+    (rows: MappedPreviewRow[], source: LeadSource, sourceTag: string, skipDuplicates: boolean) => {
+      const now = new Date().toISOString();
+      const validRows = rows.filter((r) => r.companyName.trim() && (!skipDuplicates || !r.isDuplicate));
+      if (validRows.length === 0) {
+        pushToast({ type: 'warning', title: 'No importable rows remaining' });
+        return;
+      }
+
+      setDb((prev) => {
+        const reps = prev.users.filter(
+          (u) => ['sales_executive', 'senior_sales', 'sales_intern'].includes(u.roleId) && u.isActive,
+        );
+        let cursor = prev.roundRobinCursor;
+
+        const incoming: Lead[] = validRows.map((r) => {
+          const { owner, nextCursor } = pickRoundRobinOwner(reps, cursor);
+          cursor = nextCursor;
+          const emailStatus = r.email && r.emailValid ? 'syntax_ok' : r.email ? 'invalid' : 'unverified';
+          const scored = scoreLeadDeterministic({
+            missingWebsite: r.missingWebsite,
+            gmbReviewCount: r.gmbReviewCount,
+            gmbRating: r.gmbRating,
+            emailStatus,
+            phoneValid: r.phoneValid,
+            industry: r.industry,
+            jobTitle: r.jobTitle,
+          });
+          return {
+            id: generateId('ld'),
+            source,
+            sourceTag,
+            ownerUserId: owner?.id ?? currentUser?.id,
+            ownerName: owner?.name ?? currentUser?.name,
+            companyName: r.companyName,
+            contactName: r.contactName,
+            jobTitle: r.jobTitle,
+            industry: r.industry || 'Local Reference',
+            employeeBand: r.employeeBand,
+            email: r.email,
+            phone: r.phone,
+            website: r.website,
+            domain: normalizeDomain(r.website),
+            linkedinUrl: r.linkedinUrl,
+            city: r.city,
+            stateName: r.stateName,
+            stateCode: '',
+            country: r.country || 'India',
+            address: r.address,
+            techStack: [],
+            gmbPlaceId: r.gmbPlaceId,
+            gmbRating: r.gmbRating,
+            gmbReviewCount: r.gmbReviewCount,
+            missingWebsite: r.missingWebsite,
+            dedupFingerprint: computeDedupFingerprint({
+              gmbPlaceId: r.gmbPlaceId,
+              email: r.email,
+              domain: r.website,
+              companyName: r.companyName,
+              city: r.city,
+            }),
+            emailStatus,
+            phoneValid: r.phoneValid,
+            leadScore: scored.score,
+            scoreReasons: scored.reasons,
+            status: 'new',
+            doNotContact: false,
+            createdAt: now,
+            updatedAt: now,
+          };
+        });
+
+        const { merged, addedCount, dedupedCount } = deduplicateIncomingLeads(prev.leads, incoming);
+        const job: ScrapingJob = {
+          id: generateId('imp'),
+          source: source === 'csv_import' ? 'csv_import' : source === 'json_import' ? 'json_import' : 'excel_import',
+          label: `${sourceTag} (${validRows.length} rows)`,
+          keyword: sourceTag,
+          location: 'File Upload',
+          status: 'completed',
+          totalTarget: rows.length,
+          totalScraped: validRows.length,
+          totalDeduped: dedupedCount,
+          totalVerified: addedCount,
+          createdByUserId: currentUser?.id || 'usr_admin_01',
+          createdByName: currentUser?.name || 'System',
+          createdAt: now,
+          completedAt: now,
+        };
+
+        return {
+          ...prev,
+          leads: merged,
+          roundRobinCursor: cursor,
+          scrapingJobs: [job, ...prev.scrapingJobs],
+          automationRuns: [
+            {
+              id: generateId('run'),
+              ruleId: 'rule_import_route',
+              ruleName: 'Multi-Format Import & RBAC Router',
+              entityLabel: `${sourceTag} (+${addedCount} leads)`,
+              status: 'succeeded',
+              detail: `Imported ${addedCount} new leads, skipped/merged ${dedupedCount} duplicates, scored & assigned via round-robin.`,
+              executedAt: now,
+            },
+            ...prev.automationRuns,
+          ],
+        };
+      });
+
+      pushToast({
+        type: 'success',
+        title: `Imported ${validRows.length} lead(s)`,
+        description: `Tagged "${sourceTag}", scored & routed to sales reps.`,
+      });
+    },
+    [currentUser, pushToast],
+  );
+
+  const recordScrapingJobSummary = useCallback((job: ScrapingJob) => {
+    setDb((prev) => {
+      const exists = prev.scrapingJobs.some((j) => j.id === job.id);
+      return {
+        ...prev,
+        scrapingJobs: exists
+          ? prev.scrapingJobs.map((j) => (j.id === job.id ? { ...j, ...job } : j))
+          : [job, ...prev.scrapingJobs],
+      };
+    });
+  }, []);
+
   const ingestLeadQuick = useCallback(
     (input: {
       companyName: string;
@@ -2174,6 +2445,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       updateAutomation,
       launchScrapingJob,
       ingestLeadQuick,
+      ingestStreamedLead,
+      importMappedLeads,
+      recordScrapingJobSummary,
       createDealFromLead,
       createDeal,
       updateDeal,
@@ -2243,6 +2517,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       updateAutomation,
       launchScrapingJob,
       ingestLeadQuick,
+      ingestStreamedLead,
+      importMappedLeads,
+      recordScrapingJobSummary,
       createDealFromLead,
       createDeal,
       updateDeal,

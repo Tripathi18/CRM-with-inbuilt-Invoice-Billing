@@ -1,5 +1,5 @@
 // Pathixo GMB Companion Content Script (Manifest V3)
-// Extracts visible Google Maps business card fields and POSTs to /api/v1/leads/gmb-ingest
+// Extracts visible Google Maps business card fields and POSTs to /api/webhooks/gmb-extension
 // Authenticated with per-user revocable X-Pathixo-Ext-Key (stored in chrome.storage.sync).
 
 function extractVisiblePlaceCards() {
@@ -29,7 +29,7 @@ function extractVisiblePlaceCards() {
 
 window.pathixoCaptureGmb = async function pathixoCaptureGmb(apiUrl, extApiKey) {
   const leads = extractVisiblePlaceCards();
-  const res = await fetch(`${apiUrl.replace(/\/$/, '')}/api/v1/leads/gmb-ingest`, {
+  const res = await fetch(`${apiUrl.replace(/\/$/, '')}/api/webhooks/gmb-extension`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',

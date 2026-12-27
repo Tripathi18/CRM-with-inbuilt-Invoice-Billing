@@ -3,11 +3,15 @@
 import type { RevenueStream } from './types';
 
 export type LeadSource =
+  | 'sellbird_live'
   | 'apollo_api'
   | 'gmaps_bulk'
   | 'gmb_extension'
+  | 'osm_live'
   | 'inbound_web'
+  | 'excel_import'
   | 'csv_import'
+  | 'json_import'
   | 'manual';
 
 export type EmailVerificationStatus =
@@ -58,6 +62,8 @@ export interface Lead {
   stateName: string;
   stateCode: string;
   country: string;
+  address?: string;
+  sourceTag?: string; // e.g., "Local Reference / Excel Import"
   techStack: string[];
 
   // Local GMB metadata
@@ -85,7 +91,15 @@ export interface Lead {
 
 export interface ScrapingJob {
   id: string;
-  source: 'apollo_api' | 'gmaps_bulk' | 'gmb_extension' | 'csv_import';
+  source:
+    | 'sellbird_live'
+    | 'apollo_api'
+    | 'gmaps_bulk'
+    | 'gmb_extension'
+    | 'osm_live'
+    | 'excel_import'
+    | 'csv_import'
+    | 'json_import';
   label: string;
   keyword: string;
   location: string;
@@ -191,6 +205,10 @@ export const LEAD_SOURCE_META: Record<
   LeadSource,
   { label: string; badge: string }
 > = {
+  sellbird_live: {
+    label: 'Sellbird Live',
+    badge: 'bg-violet-50 text-violet-700 border-violet-200 dark:bg-violet-950/60 dark:text-violet-300 dark:border-violet-800',
+  },
   apollo_api: {
     label: 'Apollo B2B',
     badge: 'bg-indigo-50 text-indigo-700 border-indigo-200 dark:bg-indigo-950/60 dark:text-indigo-300 dark:border-indigo-800',
@@ -203,13 +221,25 @@ export const LEAD_SOURCE_META: Record<
     label: 'GMB Extension',
     badge: 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-800',
   },
+  osm_live: {
+    label: 'Live Directory (OSM)',
+    badge: 'bg-cyan-50 text-cyan-700 border-cyan-200 dark:bg-cyan-950/60 dark:text-cyan-300 dark:border-cyan-800',
+  },
   inbound_web: {
     label: 'Website',
     badge: 'bg-teal-50 text-teal-700 border-teal-200 dark:bg-teal-950/60 dark:text-teal-300 dark:border-teal-800',
   },
+  excel_import: {
+    label: 'Local Ref / Excel',
+    badge: 'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/60 dark:text-amber-300 dark:border-amber-800',
+  },
   csv_import: {
     label: 'CSV Import',
     badge: 'bg-slate-100 text-slate-700 border-slate-200 dark:bg-zinc-800 dark:text-zinc-300 dark:border-zinc-700',
+  },
+  json_import: {
+    label: 'JSON Import',
+    badge: 'bg-fuchsia-50 text-fuchsia-700 border-fuchsia-200 dark:bg-fuchsia-950/60 dark:text-fuchsia-300 dark:border-fuchsia-800',
   },
   manual: {
     label: 'Manual',
