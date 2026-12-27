@@ -3,16 +3,35 @@
 import type { RevenueStream } from './types';
 
 export type LeadSource =
+  | 'osm_live'
+  | 'gmaps_browser'
+  | 'gmb_extension'
+  | 'directory_capture'
+  | 'website_import'
   | 'sellbird_live'
   | 'apollo_api'
   | 'gmaps_bulk'
-  | 'gmb_extension'
-  | 'osm_live'
   | 'inbound_web'
   | 'excel_import'
   | 'csv_import'
   | 'json_import'
   | 'manual';
+
+export type EmailLabel = 'verified' | 'risky' | 'guess' | 'invalid';
+
+export interface FieldProvenance {
+  source: string;
+  url: string;
+  capturedAt: string;
+  note?: string;
+}
+
+export interface LeadSocials {
+  instagram?: string;
+  facebook?: string;
+  youtube?: string;
+  twitter?: string;
+}
 
 export type EmailVerificationStatus =
   | 'unverified'
@@ -74,9 +93,22 @@ export interface Lead {
   gmbOpeningHours?: string;
   missingWebsite: boolean;
 
-  // Hygiene, dedup & deterministic scoring
+  // Hygiene, dedup, provenance & deterministic scoring
   dedupFingerprint: string;
   emailStatus: EmailVerificationStatus;
+  emailLabel?: EmailLabel;
+  emailReason?: string;
+  whatsappUrl?: string;
+  socials?: LeadSocials;
+  openingHours?: string;
+  buyingSignals?: string[];
+  pathixoFit?: string;
+  pathixoFitReasons?: string[];
+  sourceUrl?: string;
+  capturedAt?: string;
+  fieldSources?: Record<string, FieldProvenance>;
+  tags?: string[];
+  purpose?: string; // DPDP Act 2023 collection purpose
   phoneValid: boolean;
   leadScore: number; // 0..100
   scoreReasons: string[];
@@ -205,25 +237,37 @@ export const LEAD_SOURCE_META: Record<
   LeadSource,
   { label: string; badge: string }
 > = {
+  osm_live: {
+    label: 'OpenStreetMap',
+    badge: 'bg-cyan-50 text-cyan-700 border-cyan-200 dark:bg-cyan-950/60 dark:text-cyan-300 dark:border-cyan-800',
+  },
+  gmaps_browser: {
+    label: 'Google Maps (Restricted)',
+    badge: 'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/60 dark:text-rose-300 dark:border-rose-800',
+  },
+  gmb_extension: {
+    label: 'Chrome Extension',
+    badge: 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-800',
+  },
+  directory_capture: {
+    label: 'Directory Capture',
+    badge: 'bg-orange-50 text-orange-700 border-orange-200 dark:bg-orange-950/60 dark:text-orange-300 dark:border-orange-800',
+  },
+  website_import: {
+    label: 'URL Import',
+    badge: 'bg-sky-50 text-sky-700 border-sky-200 dark:bg-sky-950/60 dark:text-sky-300 dark:border-sky-800',
+  },
   sellbird_live: {
-    label: 'Sellbird Live',
+    label: 'Self-Hosted Live',
     badge: 'bg-violet-50 text-violet-700 border-violet-200 dark:bg-violet-950/60 dark:text-violet-300 dark:border-violet-800',
   },
   apollo_api: {
-    label: 'Apollo B2B',
-    badge: 'bg-indigo-50 text-indigo-700 border-indigo-200 dark:bg-indigo-950/60 dark:text-indigo-300 dark:border-indigo-800',
+    label: 'Legacy B2B',
+    badge: 'bg-slate-100 text-slate-600 border-slate-200 dark:bg-zinc-800 dark:text-zinc-300 dark:border-zinc-700',
   },
   gmaps_bulk: {
-    label: 'Outscraper Maps',
-    badge: 'bg-sky-50 text-sky-700 border-sky-200 dark:bg-sky-950/60 dark:text-sky-300 dark:border-sky-800',
-  },
-  gmb_extension: {
-    label: 'GMB Extension',
-    badge: 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-800',
-  },
-  osm_live: {
-    label: 'Live Directory (OSM)',
-    badge: 'bg-cyan-50 text-cyan-700 border-cyan-200 dark:bg-cyan-950/60 dark:text-cyan-300 dark:border-cyan-800',
+    label: 'Legacy Maps',
+    badge: 'bg-slate-100 text-slate-600 border-slate-200 dark:bg-zinc-800 dark:text-zinc-300 dark:border-zinc-700',
   },
   inbound_web: {
     label: 'Website',
@@ -245,6 +289,18 @@ export const LEAD_SOURCE_META: Record<
     label: 'Manual',
     badge: 'bg-slate-100 text-slate-700 border-slate-200 dark:bg-zinc-800 dark:text-zinc-300 dark:border-zinc-700',
   },
+};
+
+export const BUYING_SIGNAL_META: Record<string, { label: string; cls: string }> = {
+  no_website: { label: 'No Website', cls: 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300' },
+  no_chatbot: { label: 'No Chatbot', cls: 'bg-violet-100 text-violet-800 dark:bg-violet-950/60 dark:text-violet-300' },
+  no_online_booking: { label: 'No Booking', cls: 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300' },
+  no_crm_analytics: { label: 'No CRM/Analytics', cls: 'bg-sky-100 text-sky-800 dark:bg-sky-950/60 dark:text-sky-300' },
+  outdated_copyright: { label: 'Outdated ©', cls: 'bg-orange-100 text-orange-800 dark:bg-orange-950/60 dark:text-orange-300' },
+  not_mobile_friendly: { label: 'Not Mobile-Ready', cls: 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300' },
+  hiring_page: { label: 'Hiring', cls: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300' },
+  running_ads_pixel: { label: 'Running Ads', cls: 'bg-teal-100 text-teal-800 dark:bg-teal-950/60 dark:text-teal-300' },
+  robots_restricted: { label: 'robots.txt Skip', cls: 'bg-slate-100 text-slate-600 dark:bg-zinc-800 dark:text-zinc-300' },
 };
 
 export function normalizeDomain(input: string): string {
@@ -284,16 +340,40 @@ export function isValidEmailSyntax(email: string): boolean {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test((email || '').trim());
 }
 
+/** Normalize Indian phone numbers to +91 XXXXX XXXXX */
+export function normalizePhoneIN(raw: string): string {
+  const digits = (raw || '').replace(/\D/g, '');
+  if (digits.length === 10 && /^[6-9]/.test(digits)) {
+    return `+91 ${digits.slice(0, 5)} ${digits.slice(5)}`;
+  }
+  if (digits.length === 12 && digits.startsWith('91')) {
+    const core = digits.slice(2);
+    return `+91 ${core.slice(0, 5)} ${core.slice(5)}`;
+  }
+  return (raw || '').trim();
+}
+
+/** DPDP Act 2023 + Email Safety: NEVER outreach to DNC, guess, or invalid emails */
+export function canSendOutreachToLead(lead: Pick<Lead, 'email' | 'emailLabel' | 'emailStatus' | 'doNotContact'>): boolean {
+  if (lead.doNotContact) return false;
+  if (!lead.email || !isValidEmailSyntax(lead.email)) return false;
+  if (lead.emailLabel === 'guess' || lead.emailLabel === 'invalid') return false;
+  if (lead.emailStatus === 'invalid') return false;
+  return true;
+}
+
 /** Deterministic 0–100 Rule-Based Lead Scoring (Zero Paid LLMs) */
 export function scoreLeadDeterministic(input: {
   missingWebsite?: boolean;
   gmbReviewCount?: number;
   gmbRating?: number;
   emailStatus?: EmailVerificationStatus;
+  emailLabel?: EmailLabel;
   phoneValid?: boolean;
   industry?: string;
   jobTitle?: string;
   techStack?: string[];
+  buyingSignals?: string[];
 }): { score: number; reasons: string[] } {
   let score = 0;
   const reasons: string[] = [];
@@ -306,7 +386,9 @@ export function scoreLeadDeterministic(input: {
     reasons.push('Missing website — strong web-build fit (+20)');
   }
 
-  if (input.emailStatus === 'smtp_verified' || input.emailStatus === 'mx_valid') {
+  if (input.emailLabel === 'guess' || input.emailLabel === 'invalid') {
+    reasons.push(`Email marked "${input.emailLabel}" — outreach blocked (+0)`);
+  } else if (input.emailStatus === 'smtp_verified' || input.emailStatus === 'mx_valid') {
     score += 20;
     reasons.push(`Deliverable email (${input.emailStatus}) (+20)`);
   } else if (input.emailStatus === 'syntax_ok') {
@@ -332,6 +414,32 @@ export function scoreLeadDeterministic(input: {
   if (input.techStack?.some((t) => /wordpress|wix|php5|jquery|blogspot/i.test(t))) {
     score += 10;
     reasons.push('Legacy web stack — modernization opportunity (+10)');
+  }
+
+  const sigs = input.buyingSignals || [];
+  if (sigs.includes('no_chatbot')) {
+    score += 12;
+    reasons.push('No AI chatbot detected — Pathixo automation fit (+12)');
+  }
+  if (sigs.includes('no_online_booking')) {
+    score += 10;
+    reasons.push('No online booking flow (+10)');
+  }
+  if (sigs.includes('no_crm_analytics')) {
+    score += 8;
+    reasons.push('No CRM/analytics tracking (+8)');
+  }
+  if (sigs.includes('outdated_copyright') || sigs.includes('not_mobile_friendly')) {
+    score += 10;
+    reasons.push('Website modernization signal (+10)');
+  }
+  if (sigs.includes('running_ads_pixel')) {
+    score += 10;
+    reasons.push('Running paid ads — high-intent CRO/marketing fit (+10)');
+  }
+  if (sigs.includes('hiring_page')) {
+    score += 8;
+    reasons.push('Actively hiring — budget signal (+8)');
   }
 
   return { score: Math.min(100, score), reasons };
@@ -365,10 +473,31 @@ export function deduplicateIncomingLeads(
     if (match) {
       dedupedCount += 1;
       match.email = match.email || raw.email;
+      if (raw.emailLabel) match.emailLabel = raw.emailLabel;
+      if (raw.emailReason) match.emailReason = raw.emailReason;
+      if (raw.emailStatus && raw.emailStatus !== 'unverified') match.emailStatus = raw.emailStatus;
       match.phone = match.phone || raw.phone;
+      match.phoneValid = match.phoneValid || raw.phoneValid;
+      match.contactName = match.contactName || raw.contactName;
+      match.website = match.website || raw.website;
+      match.domain = match.domain || raw.domain;
+      match.whatsappUrl = match.whatsappUrl || raw.whatsappUrl;
+      match.openingHours = match.openingHours || raw.openingHours;
+      match.address = match.address || raw.address;
+      match.socials = { ...(match.socials || {}), ...(raw.socials || {}) };
+      match.buyingSignals = Array.from(new Set([...(match.buyingSignals || []), ...(raw.buyingSignals || [])]));
+      match.pathixoFit = raw.pathixoFit || match.pathixoFit;
+      match.pathixoFitReasons = raw.pathixoFitReasons?.length ? raw.pathixoFitReasons : match.pathixoFitReasons;
+      match.fieldSources = { ...(match.fieldSources || {}), ...(raw.fieldSources || {}) };
       match.linkedinUrl = match.linkedinUrl || raw.linkedinUrl;
       match.gmbRating = match.gmbRating ?? raw.gmbRating;
       match.gmbReviewCount = match.gmbReviewCount ?? raw.gmbReviewCount;
+      if (raw.status === 'enriched' && match.status === 'enriching') {
+        match.status = 'enriched';
+      }
+      const rescored = scoreLeadDeterministic(match);
+      match.leadScore = rescored.score;
+      match.scoreReasons = rescored.reasons;
       match.updatedAt = new Date().toISOString();
     } else {
       const scored = scoreLeadDeterministic(raw);

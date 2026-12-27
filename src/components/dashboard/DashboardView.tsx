@@ -453,10 +453,10 @@ export const DashboardView: React.FC = () => {
           </div>
           <div>
             <h3 className="text-sm font-extrabold text-slate-900 dark:text-white">
-              Scraper Quota &amp; Lead Velocity
+              Self-Hosted Lead Engine Velocity
             </h3>
             <p className="text-[11px] text-slate-500 dark:text-zinc-400">
-              Deterministic Zero-LLM ingestion ({data.leadMetrics.jobCount} jobs run)
+              No paid API keys · Zero credit limits ({data.leadMetrics.jobCount} jobs logged)
             </p>
           </div>
         </div>
@@ -465,7 +465,7 @@ export const DashboardView: React.FC = () => {
           onClick={() => setActiveNav('leads')}
           className="inline-flex items-center gap-1 rounded-xl border border-teal-200 bg-teal-50 px-3 py-1.5 text-[11px] font-bold text-teal-800 transition hover:bg-teal-100 dark:border-teal-900/60 dark:bg-teal-950/40 dark:text-teal-300"
         >
-          Lead Finder
+          Lead Engine
           <ArrowUpRight className="h-3.5 w-3.5" />
         </button>
       </div>
@@ -473,16 +473,16 @@ export const DashboardView: React.FC = () => {
       <div className="mt-4">
         <div className="mb-1.5 flex items-center justify-between text-[11px]">
           <span className="font-semibold text-slate-600 dark:text-zinc-300">
-            Monthly Extraction Credits
+            Politeness Mode · OpenStreetMap + Website Crawler + Extension
           </span>
-          <span className="tabular-nums font-mono font-bold text-slate-900 dark:text-white">
-            {data.leadMetrics.scrapedCount.toLocaleString('en-IN')} / {data.leadMetrics.monthlyQuota.toLocaleString('en-IN')} ({data.leadMetrics.scraperQuotaPct}%)
+          <span className="tabular-nums font-mono font-bold text-emerald-700 dark:text-emerald-300">
+            ₹0 API Cost
           </span>
         </div>
         <div className="h-2.5 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-zinc-800">
           <div
             className="h-full rounded-full bg-gradient-to-r from-[#00A39B] to-emerald-500 transition-all duration-500"
-            style={{ width: `${data.leadMetrics.scraperQuotaPct}%` }}
+            style={{ width: `${Math.min(100, Math.max(8, data.leadMetrics.verifiedPct))}%` }}
           />
         </div>
       </div>

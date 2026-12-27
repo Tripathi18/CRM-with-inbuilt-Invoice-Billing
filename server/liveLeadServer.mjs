@@ -1,57 +1,55 @@
 /**
- * Pathixo Real-Time Lead Streaming Gateway (Zero-Paid-LLM)
- * --------------------------------------------------------
- * Pure Node.js HTTP + SSE + DNS MX server (no extra npm dependencies required).
- *
- * Live Connectors:
- *   1. OpenStreetMap Live Directory (Nominatim + Overpass API) — ZERO API key required, real live POI data
- *   2. Sellbird-Style Live Prospecting — OSM/Website enrichment + deterministic MX check (no paid LLMs)
- *   3. Apollo.io B2B Search API — requires APOLLO_API_KEY
- *   4. Outscraper Google Maps API — requires OUTSCRAPER_API_KEY
- *   5. Zantatech-Style GMB Chrome Extension Webhook — POST /api/webhooks/gmb-extension (alias /api/v1/leads/gmb-ingest)
+ * Pathixo Self-Hosted Lead Engine Gateway (ZERO Paid API Keys)
+ * -------------------------------------------------------------
+ * Pure Node.js HTTP + SSE background job runner, compliance guard,
+ * robots.txt-aware website enricher, and self-hosted email verifier.
  *
  * Start locally:
  *   npm run dev:server
  */
 
 import http from 'node:http';
-import fs from 'node:fs';
-import path from 'node:path';
-import dns from 'node:dns/promises';
 import crypto from 'node:crypto';
 import { URL } from 'node:url';
-
-// Minimal zero-dep .env loader (never overwrites existing env vars)
-function loadDotEnv() {
-  try {
-    const envPath = path.resolve(process.cwd(), '.env');
-    if (!fs.existsSync(envPath)) return;
-    const lines = fs.readFileSync(envPath, 'utf8').split(/\r?\n/);
-    for (const raw of lines) {
-      const line = raw.trim();
-      if (!line || line.startsWith('#')) continue;
-      const eq = line.indexOf('=');
-      if (eq < 1) continue;
-      const key = line.slice(0, eq).trim();
-      let val = line.slice(eq + 1).trim();
-      if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
-        val = val.slice(1, -1);
-      }
-      if (!process.env[key]) process.env[key] = val;
-    }
-  } catch {
-    // ignore missing/unreadable .env
-  }
-}
-
-loadDotEnv();
+import {
+  appendAuditLog,
+  checkExtensionRateLimit,
+  getEngineState,
+  getRemainingDailyCap,
+  incrementDailyUsage,
+  scheduleSave,
+} from './leadEngine/compliance.mjs';
+import {
+  isSocialOnlyUrl,
+  makeProvenance,
+  normalizeCategory,
+  normalizeCity,
+  normalizeDomain,
+  normalizePhone,
+  sleep,
+} from './leadEngine/types.mjs';
+import { osmSource } from './leadEngine/sources/osmSource.mjs';
+import { googleMapsBrowserSource } from './leadEngine/sources/googleMapsBrowserSource.mjs';
+import { directoryCaptureSource } from './leadEngine/sources/directoryCapture.mjs';
+import { enrichLeadFromWebsite } from './leadEngine/sources/websiteEnricher.mjs';
+import { verifyEmailAddress } from './leadEngine/sources/emailVerifier.mjs';
 
 const PORT = Number(process.env.LEAD_SERVER_PORT || 8787);
 const STARTED_AT = Date.now();
-const OSM_USER_AGENT = `PathixoRevenueOS/3.0 (${process.env.OSM_CONTACT_EMAIL || 'founder@pathixo.com'})`;
 
-/** Active SSE subscribers listening for live webhook pushes (GMB extension, etc.) */
+/** Pluggable LeadSource registry (add optional sources without changing orchestrator) */
+const SOURCE_REGISTRY = {
+  osm_live: osmSource,
+  gmaps_browser: googleMapsBrowserSource,
+  directory_capture: directoryCaptureSource,
+};
+
+/** Persistent SSE listeners for Chrome Extension captures & global events */
 const liveSubscribers = new Set();
+
+/** Active job runtime handles: jobId -> { abortCtrl, subscribers: Set<res>, events: Array } */
+const activeJobRuntimes = new Map();
+
 let lastWebhookAt = null;
 let totalWebhookLeads = 0;
 
@@ -84,7 +82,7 @@ function writeSse(res, event, data) {
   res.write(`data: ${JSON.stringify(data)}\n\n`);
 }
 
-function broadcastEvent(event, data) {
+function broadcastGlobal(event, data) {
   for (const res of liveSubscribers) {
     try {
       writeSse(res, event, data);
@@ -92,408 +90,6 @@ function broadcastEvent(event, data) {
       liveSubscribers.delete(res);
     }
   }
-}
-
-function normalizeDomain(input) {
-  if (!input) return '';
-  return String(input)
-    .trim()
-    .toLowerCase()
-    .replace(/^https?:\/\//, '')
-    .replace(/^www\./, '')
-    .split(/[/?#]/)[0];
-}
-
-function isSocialOnlyUrl(url) {
-  return /facebook\.com|instagram\.com|linktr\.ee|wa\.me|whatsapp\.com/i.test(String(url || ''));
-}
-
-function isValidEmailSyntax(email) {
-  return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(String(email || '').trim());
-}
-
-/** Real DNS MX check with short timeout & in-memory cache */
-const mxCache = new Map();
-async function checkEmailMx(email) {
-  const clean = String(email || '').trim().toLowerCase();
-  if (!clean) return 'unverified';
-  if (!isValidEmailSyntax(clean)) return 'invalid';
-  const domain = clean.split('@')[1];
-  if (!domain) return 'invalid';
-  if (mxCache.has(domain)) return mxCache.get(domain);
-
-  try {
-    const records = await Promise.race([
-      dns.resolveMx(domain),
-      new Promise((_, reject) => setTimeout(() => reject(new Error('MX_TIMEOUT')), 2500)),
-    ]);
-    const status = Array.isArray(records) && records.length > 0 ? 'mx_valid' : 'syntax_ok';
-    mxCache.set(domain, status);
-    return status;
-  } catch {
-    mxCache.set(domain, 'syntax_ok');
-    return 'syntax_ok';
-  }
-}
-
-function getConnectorStatus() {
-  return {
-    ok: true,
-    uptimeSec: Math.round((Date.now() - STARTED_AT) / 1000),
-    sseSubscribers: liveSubscribers.size,
-    lastWebhookAt,
-    totalWebhookLeads,
-    connectors: {
-      osm_live: {
-        id: 'osm_live',
-        label: 'Live Directory (OpenStreetMap)',
-        status: 'ready',
-        requiresKey: false,
-        envKey: null,
-        detail: 'Free live Nominatim + Overpass POI search (no API key needed).',
-      },
-      sellbird_live: {
-        id: 'sellbird_live',
-        label: 'Sellbird-Style Live Prospecting',
-        status: 'ready',
-        requiresKey: false,
-        envKey: null,
-        detail: 'Deterministic live discovery + DNS MX check + optional website probe (zero paid LLM).',
-      },
-      apollo_api: {
-        id: 'apollo_api',
-        label: 'Apollo.io B2B Search',
-        status: process.env.APOLLO_API_KEY ? 'ready' : 'key_required',
-        requiresKey: true,
-        envKey: 'APOLLO_API_KEY',
-        detail: process.env.APOLLO_API_KEY
-          ? 'Connected via APOLLO_API_KEY.'
-          : 'Set APOLLO_API_KEY in .env to enable live Apollo B2B querying.',
-      },
-      gmaps_bulk: {
-        id: 'gmaps_bulk',
-        label: 'Outscraper Google Maps',
-        status: process.env.OUTSCRAPER_API_KEY ? 'ready' : 'key_required',
-        requiresKey: true,
-        envKey: 'OUTSCRAPER_API_KEY',
-        detail: process.env.OUTSCRAPER_API_KEY
-          ? 'Connected via OUTSCRAPER_API_KEY.'
-          : 'Set OUTSCRAPER_API_KEY in .env to enable live Outscraper extraction.',
-      },
-      gmb_extension: {
-        id: 'gmb_extension',
-        label: 'GMB Extension Webhook (Zantatech-Style)',
-        status: 'ready',
-        requiresKey: false,
-        envKey: 'PATHIXO_EXT_API_KEY',
-        detail: 'Listening at POST /api/webhooks/gmb-extension (real-time SSE broadcast enabled).',
-      },
-    },
-  };
-}
-
-/** Lightweight HTML meta email probe (deterministic, zero-LLM, 2.5s timeout) */
-async function probeWebsiteForEmail(websiteUrl, signal) {
-  if (!websiteUrl || isSocialOnlyUrl(websiteUrl)) return '';
-  try {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 2500);
-    const onAbort = () => ctrl.abort();
-    signal?.addEventListener('abort', onAbort, { once: true });
-    const res = await fetch(websiteUrl, {
-      signal: ctrl.signal,
-      headers: { 'User-Agent': OSM_USER_AGENT, Accept: 'text/html' },
-      redirect: 'follow',
-    });
-    clearTimeout(timer);
-    signal?.removeEventListener('abort', onAbort);
-    if (!res.ok) return '';
-    const html = (await res.text()).slice(0, 60000);
-    const mailtoMatch = html.match(/mailto:([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/);
-    if (mailtoMatch && !/example\.com|sentry\.io|wixpress/i.test(mailtoMatch[1])) {
-      return mailtoMatch[1].toLowerCase();
-    }
-    const emailMatch = html.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.(?:com|in|io|co|org|net|ai)/);
-    if (emailMatch && !/example\.com|sentry\.io|wixpress|schema\.org/i.test(emailMatch[0])) {
-      return emailMatch[0].toLowerCase();
-    }
-    return '';
-  } catch {
-    return '';
-  }
-}
-
-/** Adapter 1: Live OpenStreetMap Nominatim + Overpass POI search (100% real, free, zero key) */
-async function runOsmLiveAdapter({ keyword, location, industry, limit, missingWebsiteOnly, enrichWeb }, emit, signal) {
-  emit('progress', { stage: 'geocode', pct: 12, message: `Geocoding "${location}" via OpenStreetMap Nominatim...` });
-
-  const searchQuery = [keyword, location].filter(Boolean).join(' ');
-  const nomUrl = new URL('https://nominatim.openstreetmap.org/search');
-  nomUrl.searchParams.set('q', searchQuery);
-  nomUrl.searchParams.set('format', 'jsonv2');
-  nomUrl.searchParams.set('addressdetails', '1');
-  nomUrl.searchParams.set('extratags', '1');
-  nomUrl.searchParams.set('limit', String(Math.min(50, Math.max(5, limit))));
-
-  const nomRes = await fetch(nomUrl.toString(), {
-    signal,
-    headers: {
-      'User-Agent': OSM_USER_AGENT,
-      Accept: 'application/json',
-    },
-  });
-
-  if (!nomRes.ok) {
-    throw new Error(`OpenStreetMap Nominatim returned HTTP ${nomRes.status}`);
-  }
-  const places = await nomRes.json();
-  if (!Array.isArray(places)) {
-    throw new Error('Unexpected response format from OpenStreetMap Nominatim.');
-  }
-
-  emit('progress', {
-    stage: 'enrich',
-    pct: 35,
-    scanned: places.length,
-    message: `Found ${places.length} live directory matches. Streaming & verifying records...`,
-  });
-
-  const leads = [];
-  for (let i = 0; i < places.length; i++) {
-    if (signal?.aborted) break;
-    const p = places[i];
-    const tags = p.extratags || {};
-    const addr = p.address || {};
-    const name = p.name || String(p.display_name || '').split(',')[0].trim();
-    if (!name) continue;
-
-    const rawWebsite = tags.website || tags['contact:website'] || tags.url || '';
-    const missingWebsite = !rawWebsite || isSocialOnlyUrl(rawWebsite);
-    if (missingWebsiteOnly && !missingWebsite) continue;
-
-    let email = tags.email || tags['contact:email'] || '';
-    if (!email && enrichWeb && rawWebsite && !missingWebsite) {
-      email = await probeWebsiteForEmail(rawWebsite, signal);
-    }
-    const emailStatus = email ? await checkEmailMx(email) : 'unverified';
-    const phone = tags.phone || tags['contact:phone'] || tags['contact:mobile'] || '';
-    const city = addr.city || addr.town || addr.village || addr.county || location.split(',')[0] || '';
-    const stateName = addr.state || '';
-    const country = addr.country || 'India';
-    const addressLine = String(p.display_name || '');
-
-    const lead = {
-      source: enrichWeb ? 'sellbird_live' : 'osm_live',
-      companyName: name,
-      contactName: tags.operator || '',
-      jobTitle: '',
-      industry: industry || p.type || p.class || 'Local Business',
-      employeeBand: '',
-      email,
-      phone,
-      website: rawWebsite,
-      domain: normalizeDomain(rawWebsite),
-      linkedinUrl: tags['contact:linkedin'] || '',
-      city,
-      stateName,
-      stateCode: '',
-      country,
-      address: addressLine,
-      gmbPlaceId: `osm_${p.osm_type || 'node'}_${p.osm_id || i}`,
-      gmbCategory: p.type || p.class || '',
-      missingWebsite,
-      emailStatus,
-      phoneValid: phone.replace(/\D/g, '').length >= 8,
-      sourceTag: enrichWeb ? 'Sellbird Live (Zero-LLM)' : 'OpenStreetMap Live Directory',
-    };
-    leads.push(lead);
-    emit('lead', { lead, index: i + 1, total: places.length });
-    emit('progress', {
-      stage: 'streaming',
-      pct: Math.min(96, 35 + Math.round(((i + 1) / Math.max(1, places.length)) * 60)),
-      scanned: places.length,
-      found: leads.length,
-      message: `Streamed ${leads.length}/${places.length} live records...`,
-    });
-  }
-
-  return leads;
-}
-
-/** Adapter 2: Real Apollo.io B2B Search API (requires APOLLO_API_KEY) */
-async function runApolloAdapter({ keyword, location, industry, limit }, emit, signal) {
-  const apiKey = process.env.APOLLO_API_KEY;
-  if (!apiKey) {
-    const err = new Error('APOLLO_API_KEY is not configured in .env');
-    err.code = 'API_KEY_REQUIRED';
-    err.hint = 'Add APOLLO_API_KEY=your_key to .env and restart `npm run dev:server`.';
-    throw err;
-  }
-
-  emit('progress', { stage: 'query', pct: 20, message: 'Querying live Apollo.io B2B API...' });
-
-  const body = {
-    q_keywords: [keyword, industry].filter(Boolean).join(' '),
-    person_locations: location ? [location] : [],
-    page: 1,
-    per_page: Math.min(50, Math.max(1, limit)),
-  };
-
-  const res = await fetch('https://api.apollo.io/api/v1/mixed_people/search', {
-    method: 'POST',
-    signal,
-    headers: {
-      'Content-Type': 'application/json',
-      'Cache-Control': 'no-cache',
-      'X-Api-Key': apiKey,
-    },
-    body: JSON.stringify(body),
-  });
-
-  if (!res.ok) {
-    const text = await res.text().catch(() => '');
-    throw new Error(`Apollo API error HTTP ${res.status}: ${text.slice(0, 180)}`);
-  }
-
-  const data = await res.json();
-  const people = Array.isArray(data.people) ? data.people : [];
-  emit('progress', {
-    stage: 'enrich',
-    pct: 45,
-    scanned: people.length,
-    message: `Received ${people.length} B2B contacts from Apollo. Verifying MX records...`,
-  });
-
-  const leads = [];
-  for (let i = 0; i < people.length; i++) {
-    if (signal?.aborted) break;
-    const p = people[i];
-    const org = p.organization || {};
-    const email = p.email && !p.email.includes('email_not_unlocked') ? p.email : '';
-    const emailStatus = email ? await checkEmailMx(email) : 'unverified';
-    const website = org.website_url || '';
-    const phone = p.phone_numbers?.[0]?.sanitized_number || org.phone || '';
-
-    const lead = {
-      source: 'apollo_api',
-      companyName: org.name || p.organization_name || 'Unknown Company',
-      contactName: [p.first_name, p.last_name].filter(Boolean).join(' ') || p.name || '',
-      jobTitle: p.title || '',
-      industry: org.industry || industry || '',
-      employeeBand: org.estimated_num_employees ? String(org.estimated_num_employees) : '',
-      email,
-      phone,
-      website,
-      domain: normalizeDomain(org.primary_domain || website),
-      linkedinUrl: p.linkedin_url || '',
-      city: p.city || org.city || location.split(',')[0] || '',
-      stateName: p.state || org.state || '',
-      stateCode: '',
-      country: p.country || org.country || '',
-      missingWebsite: !website,
-      emailStatus: p.email_status === 'verified' ? 'smtp_verified' : emailStatus,
-      phoneValid: phone.replace(/\D/g, '').length >= 8,
-      sourceTag: 'Apollo.io Live API',
-    };
-    leads.push(lead);
-    emit('lead', { lead, index: i + 1, total: people.length });
-    emit('progress', {
-      stage: 'streaming',
-      pct: Math.min(96, 45 + Math.round(((i + 1) / Math.max(1, people.length)) * 50)),
-      scanned: people.length,
-      found: leads.length,
-      message: `Streamed ${leads.length}/${people.length} verified B2B contacts...`,
-    });
-  }
-  return leads;
-}
-
-/** Adapter 3: Real Outscraper Google Maps API (requires OUTSCRAPER_API_KEY) */
-async function runOutscraperAdapter({ keyword, location, industry, limit, missingWebsiteOnly }, emit, signal) {
-  const apiKey = process.env.OUTSCRAPER_API_KEY;
-  if (!apiKey) {
-    const err = new Error('OUTSCRAPER_API_KEY is not configured in .env');
-    err.code = 'API_KEY_REQUIRED';
-    err.hint = 'Add OUTSCRAPER_API_KEY=your_key to .env and restart `npm run dev:server`.';
-    throw err;
-  }
-
-  emit('progress', { stage: 'query', pct: 18, message: 'Dispatching live Outscraper Google Maps search...' });
-
-  const outUrl = new URL('https://api.app.outscraper.com/maps/search-v3');
-  outUrl.searchParams.set('query', [keyword, location].filter(Boolean).join(', '));
-  outUrl.searchParams.set('limit', String(Math.min(100, Math.max(1, limit))));
-  outUrl.searchParams.set('async', 'false');
-
-  const res = await fetch(outUrl.toString(), {
-    signal,
-    headers: { 'X-API-KEY': apiKey },
-  });
-
-  if (!res.ok) {
-    const text = await res.text().catch(() => '');
-    throw new Error(`Outscraper API error HTTP ${res.status}: ${text.slice(0, 180)}`);
-  }
-
-  const payload = await res.json();
-  const rows = Array.isArray(payload?.data?.[0]) ? payload.data[0] : Array.isArray(payload?.data) ? payload.data : [];
-
-  emit('progress', {
-    stage: 'enrich',
-    pct: 45,
-    scanned: rows.length,
-    message: `Extracted ${rows.length} live Google Maps listings. Streaming...`,
-  });
-
-  const leads = [];
-  for (let i = 0; i < rows.length; i++) {
-    if (signal?.aborted) break;
-    const r = rows[i];
-    const website = r.site || r.website || '';
-    const missingWebsite = !website || isSocialOnlyUrl(website);
-    if (missingWebsiteOnly && !missingWebsite) continue;
-
-    const email = r.email_1 || r.email || '';
-    const emailStatus = email ? await checkEmailMx(email) : 'unverified';
-    const phone = r.phone || '';
-
-    const lead = {
-      source: 'gmaps_bulk',
-      companyName: r.name || 'Unknown Business',
-      contactName: r.owner_title || '',
-      jobTitle: '',
-      industry: r.category || r.type || industry || 'Local Business',
-      employeeBand: '',
-      email,
-      phone,
-      website,
-      domain: normalizeDomain(website),
-      linkedinUrl: r.linkedin || '',
-      city: r.city || location.split(',')[0] || '',
-      stateName: r.state || '',
-      stateCode: '',
-      country: r.country || '',
-      address: r.full_address || r.address || '',
-      gmbPlaceId: r.place_id || r.google_id || undefined,
-      gmbCategory: r.category || r.type || '',
-      gmbRating: typeof r.rating === 'number' ? r.rating : undefined,
-      gmbReviewCount: typeof r.reviews === 'number' ? r.reviews : undefined,
-      missingWebsite,
-      emailStatus,
-      phoneValid: phone.replace(/\D/g, '').length >= 8,
-      sourceTag: 'Outscraper Google Maps Live',
-    };
-    leads.push(lead);
-    emit('lead', { lead, index: i + 1, total: rows.length });
-    emit('progress', {
-      stage: 'streaming',
-      pct: Math.min(96, 45 + Math.round(((i + 1) / Math.max(1, rows.length)) * 50)),
-      scanned: rows.length,
-      found: leads.length,
-      message: `Streamed ${leads.length}/${rows.length} Google Maps businesses...`,
-    });
-  }
-  return leads;
 }
 
 function readJsonBody(req) {
@@ -514,6 +110,248 @@ function readJsonBody(req) {
   });
 }
 
+function emitJobEvent(jobId, event, data) {
+  const rt = activeJobRuntimes.get(jobId);
+  if (!rt) return;
+  // Retain compact replay buffer so reconnecting after refresh receives current state
+  if (rt.replay.length < 250) rt.replay.push({ event, data });
+  for (const res of rt.subscribers) {
+    try {
+      writeSse(res, event, data);
+    } catch {
+      rt.subscribers.delete(res);
+    }
+  }
+}
+
+async function getEngineStatus() {
+  const st = getEngineState();
+  const sources = {};
+  for (const [id, src] of Object.entries(SOURCE_REGISTRY)) {
+    const health = await src.healthCheck();
+    const capInfo = getRemainingDailyCap(id);
+    sources[id] = {
+      id,
+      label: src.label,
+      riskLevel: src.riskLevel,
+      rateLimit: src.rateLimit,
+      status: st.politeness.killSwitch ? 'paused_kill_switch' : health.status,
+      detail: st.politeness.killSwitch
+        ? 'Paused by global Admin Kill Switch.'
+        : health.detail,
+      tosNotice: src.tosNotice || null,
+      dailyUsed: capInfo.used,
+      dailyCap: capInfo.cap,
+      dailyRemaining: capInfo.remaining,
+    };
+  }
+  const extCap = getRemainingDailyCap('gmb_extension');
+  sources.gmb_extension = {
+    id: 'gmb_extension',
+    label: 'Chrome Extension Capture (Preferred)',
+    riskLevel: 'safe',
+    rateLimit: { minDelayMs: 0, dailyCap: extCap.cap, maxPerSearch: 100 },
+    status: st.politeness.killSwitch ? 'paused_kill_switch' : 'ready',
+    detail: 'User-initiated capture via chrome-extension/ (Google Maps, JustDial, IndiaMART, Sulekha).',
+    tosNotice: null,
+    dailyUsed: extCap.used,
+    dailyCap: extCap.cap,
+    dailyRemaining: extCap.remaining,
+  };
+  return {
+    ok: true,
+    engine: 'Pathixo Self-Hosted Lead Engine (Zero Paid API Keys)',
+    uptimeSec: Math.round((Date.now() - STARTED_AT) / 1000),
+    activeJobs: Array.from(activeJobRuntimes.values()).filter((r) => !r.done).length,
+    sseSubscribers: liveSubscribers.size,
+    lastWebhookAt,
+    totalWebhookLeads,
+    politeness: st.politeness,
+    sources,
+  };
+}
+
+/**
+ * Background Two-Stage Discovery Job Runner
+ * Stage 1: Streams name, address, phone, website immediately as found.
+ * Stage 2: Enriches each lead politely via websiteEnricher (robots.txt obeyed) + emailVerifier.
+ */
+async function runDiscoveryJob(job, params) {
+  const st = getEngineState();
+  const abortCtrl = new AbortController();
+  const runtime = {
+    abortCtrl,
+    subscribers: new Set(),
+    replay: [],
+    done: false,
+  };
+  activeJobRuntimes.set(job.id, runtime);
+
+  const selectedSources = (Array.isArray(params.sources) && params.sources.length > 0
+    ? params.sources
+    : ['osm_live']
+  ).filter((s) => Boolean(SOURCE_REGISTRY[s]));
+
+  const enrichWeb = params.enrichWeb !== false;
+  const maxResults = Math.min(Number(params.maxResults) || 20, 60);
+  const startedMs = Date.now();
+
+  emitJobEvent(job.id, 'job_start', { job });
+
+  try {
+    const stage1Leads = [];
+
+    for (const srcId of selectedSources) {
+      if (abortCtrl.signal.aborted || st.politeness.killSwitch) break;
+
+      const src = SOURCE_REGISTRY[srcId];
+      const capInfo = getRemainingDailyCap(srcId);
+      if (capInfo.remaining <= 0) {
+        job.sourceStatuses[srcId] = {
+          status: 'capped',
+          found: 0,
+          message: `Daily cap reached (${capInfo.cap}/${capInfo.cap}). Try again tomorrow or raise the cap in Compliance Controls.`,
+        };
+        emitJobEvent(job.id, 'source_status', { jobId: job.id, sourceId: srcId, ...job.sourceStatuses[srcId] });
+        continue;
+      }
+
+      job.sourceStatuses[srcId] = { status: 'running', found: 0, message: `Searching ${src.label}...` };
+      emitJobEvent(job.id, 'source_status', { jobId: job.id, sourceId: srcId, ...job.sourceStatuses[srcId] });
+
+      let srcCount = 0;
+      try {
+        const allowCount = Math.min(maxResults, capInfo.remaining);
+        for await (const rawLead of src.search(
+          {
+            keyword: params.keyword,
+            location: params.location,
+            category: params.category || '',
+          },
+          {
+            maxResults: allowCount,
+            missingWebsiteOnly: Boolean(params.missingWebsiteOnly),
+          },
+          {
+            signal: abortCtrl.signal,
+            userId: job.createdByUserId,
+            onProgress: (msg) => {
+              job.sourceStatuses[srcId].message = msg;
+              emitJobEvent(job.id, 'source_status', { jobId: job.id, sourceId: srcId, ...job.sourceStatuses[srcId] });
+            },
+          },
+        )) {
+          if (abortCtrl.signal.aborted || st.politeness.killSwitch) break;
+          srcCount += 1;
+          incrementDailyUsage(srcId, 1);
+
+          // Stage 1: emit immediately!
+          const tempKey = `${job.id}_${stage1Leads.length + 1}`;
+          const lead = {
+            ...rawLead,
+            tempKey,
+            stage: enrichWeb ? 1 : 2,
+          };
+          stage1Leads.push(lead);
+          job.totalFound = stage1Leads.length;
+          job.sourceStatuses[srcId].found = srcCount;
+          job.pct = Math.min(50, Math.round((stage1Leads.length / Math.max(1, maxResults)) * 50));
+
+          emitJobEvent(job.id, 'lead_stage1', { jobId: job.id, lead, pct: job.pct });
+          scheduleSave();
+        }
+
+        job.sourceStatuses[srcId] = {
+          status: 'completed',
+          found: srcCount,
+          message: srcCount > 0 ? `Found ${srcCount} record(s).` : 'No matching records found in this area.',
+        };
+      } catch (err) {
+        // Blocked/CAPTCHA/disabled source NEVER fails the whole job!
+        job.sourceStatuses[srcId] = {
+          status: err?.code === 'CAPTCHA_DETECTED' ? 'captcha_paused' : err?.code === 'SOURCE_DISABLED' ? 'disabled' : 'error',
+          found: srcCount,
+          code: err?.code || 'SOURCE_ERROR',
+          message: err?.message || `Source ${src.label} stopped.`,
+        };
+      }
+      emitJobEvent(job.id, 'source_status', { jobId: job.id, sourceId: srcId, ...job.sourceStatuses[srcId] });
+    }
+
+    // Stage 2: Website Enrichment + Self-Hosted Email Verification (robots.txt obeyed)
+    if (enrichWeb && stage1Leads.length > 0 && !abortCtrl.signal.aborted && !st.politeness.killSwitch) {
+      for (let i = 0; i < stage1Leads.length; i++) {
+        if (abortCtrl.signal.aborted || st.politeness.killSwitch) break;
+        const lead = stage1Leads[i];
+        const enrichCap = getRemainingDailyCap('website_enricher');
+
+        let patch = {};
+        if (lead.website && enrichCap.remaining > 0) {
+          emitJobEvent(job.id, 'progress', {
+            jobId: job.id,
+            stage: 2,
+            pct: Math.min(98, 50 + Math.round(((i + 0.5) / stage1Leads.length) * 48)),
+            message: `Enriching (${i + 1}/${stage1Leads.length}): ${lead.companyName}...`,
+          });
+          patch = await enrichLeadFromWebsite(lead, { signal: abortCtrl.signal });
+          incrementDailyUsage('website_enricher', 1);
+          await sleep(Math.max(250, st.politeness.requestDelayMs * 0.4), abortCtrl.signal);
+        } else {
+          // Still verify any email already present from OSM/directory & compute no-website buying signal
+          const enriched = await enrichLeadFromWebsite(
+            { ...lead, website: lead.missingWebsite ? '' : lead.website },
+            { signal: abortCtrl.signal },
+          );
+          patch = enriched;
+        }
+
+        const updatedLead = { ...lead, ...patch, stage: 2 };
+        job.totalEnriched = i + 1;
+        job.pct = Math.min(99, 50 + Math.round(((i + 1) / stage1Leads.length) * 49));
+        emitJobEvent(job.id, 'lead_stage2', {
+          jobId: job.id,
+          tempKey: lead.tempKey,
+          lead: updatedLead,
+          pct: job.pct,
+        });
+        scheduleSave();
+      }
+    }
+
+    job.status = abortCtrl.signal.aborted
+      ? 'cancelled'
+      : st.politeness.killSwitch
+        ? 'cancelled'
+        : 'completed';
+    job.pct = job.status === 'completed' ? 100 : job.pct;
+    job.elapsedMs = Date.now() - startedMs;
+    job.completedAt = new Date().toISOString();
+    scheduleSave();
+
+    appendAuditLog({
+      action: 'search',
+      actorName: job.createdByName,
+      actorId: job.createdByUserId,
+      detail: `${params.keyword} in ${params.location} (${selectedSources.join(', ')}) — ${job.status}`,
+      count: job.totalFound,
+    });
+
+    emitJobEvent(job.id, job.status === 'cancelled' ? 'job_cancelled' : 'job_done', {
+      jobId: job.id,
+      job,
+      elapsedMs: job.elapsedMs,
+    });
+  } finally {
+    runtime.done = true;
+    for (const res of runtime.subscribers) {
+      if (!res.writableEnded) res.end();
+    }
+    runtime.subscribers.clear();
+    // Retain replay buffer briefly for page refreshes, then prune
+    setTimeout(() => activeJobRuntimes.delete(job.id), 10 * 60_000).unref?.();
+  }
+}
+
 const server = http.createServer(async (req, res) => {
   const reqUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
   const pathname = reqUrl.pathname;
@@ -525,171 +363,356 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  // 1. Live Server & Connector Health Status
+  // 1. Engine Status & Source Health
   if (req.method === 'GET' && pathname === '/api/leads/status') {
-    sendJson(res, 200, getConnectorStatus());
+    sendJson(res, 200, await getEngineStatus());
     return;
   }
 
-  // 2. Persistent SSE Channel for real-time webhook events (GMB Chrome Extension)
-  if (req.method === 'GET' && pathname === '/api/leads/events') {
-    initSse(res);
-    liveSubscribers.add(res);
-    writeSse(res, 'connected', { ok: true, ts: new Date().toISOString(), status: getConnectorStatus() });
-    req.on('close', () => {
-      liveSubscribers.delete(res);
-    });
+  // 2. Politeness & Compliance Controls (Admin)
+  if (req.method === 'GET' && pathname === '/api/leads/politeness') {
+    sendJson(res, 200, { ok: true, politeness: getEngineState().politeness, dailyUsage: getEngineState().dailyUsage });
     return;
   }
 
-  // 3. Real-Time Lead Discovery & Streaming Endpoint (SSE)
-  if (req.method === 'GET' && pathname === '/api/leads/stream') {
-    const source = reqUrl.searchParams.get('source') || 'osm_live';
-    const keyword = (reqUrl.searchParams.get('keyword') || '').trim();
-    const location = (reqUrl.searchParams.get('location') || '').trim();
-    const industry = (reqUrl.searchParams.get('industry') || '').trim();
-    const limit = Number(reqUrl.searchParams.get('limit') || 25);
-    const missingWebsiteOnly = reqUrl.searchParams.get('missingWebsiteOnly') === 'true';
-    const jobId = `live_${crypto.randomBytes(4).toString('hex')}`;
-    const startedMs = Date.now();
-
-    initSse(res);
-    const abortCtrl = new AbortController();
-    req.on('close', () => abortCtrl.abort());
-
-    const emit = (event, data) => writeSse(res, event, { jobId, ...data });
-
-    emit('start', { source, keyword, location, industry, startedAt: new Date().toISOString() });
-
+  if (req.method === 'POST' && pathname === '/api/leads/politeness') {
     try {
-      if (!keyword) {
-        const err = new Error('Search keyword is required.');
-        err.code = 'INVALID_QUERY';
-        throw err;
+      const body = await readJsonBody(req);
+      const st = getEngineState();
+      if (typeof body.killSwitch === 'boolean') st.politeness.killSwitch = body.killSwitch;
+      if (typeof body.maxConcurrentJobs === 'number') {
+        st.politeness.maxConcurrentJobs = Math.max(1, Math.min(5, Math.round(body.maxConcurrentJobs)));
       }
-      let leads = [];
-      if (source === 'apollo_api') {
-        leads = await runApolloAdapter({ keyword, location, industry, limit }, emit, abortCtrl.signal);
-      } else if (source === 'gmaps_bulk') {
-        leads = await runOutscraperAdapter({ keyword, location, industry, limit, missingWebsiteOnly }, emit, abortCtrl.signal);
-      } else if (source === 'sellbird_live') {
-        leads = await runOsmLiveAdapter(
-          { keyword, location, industry, limit, missingWebsiteOnly, enrichWeb: true },
-          emit,
-          abortCtrl.signal,
-        );
-      } else {
-        leads = await runOsmLiveAdapter(
-          { keyword, location, industry, limit, missingWebsiteOnly, enrichWeb: false },
-          emit,
-          abortCtrl.signal,
-        );
+      if (typeof body.requestDelayMs === 'number') {
+        st.politeness.requestDelayMs = Math.max(300, Math.min(10000, Math.round(body.requestDelayMs)));
       }
-
-      emit('done', {
-        source,
-        totalStreamed: leads.length,
-        elapsedMs: Date.now() - startedMs,
-        completedAt: new Date().toISOString(),
+      if (body.dailyCaps && typeof body.dailyCaps === 'object') {
+        for (const [k, v] of Object.entries(body.dailyCaps)) {
+          if (typeof v === 'number' && Number.isFinite(v)) {
+            st.politeness.dailyCaps[k] = Math.max(0, Math.min(5000, Math.round(v)));
+          }
+        }
+      }
+      if (body.restrictedEnabled && typeof body.restrictedEnabled === 'object') {
+        for (const k of ['gmaps_browser', 'directory_capture']) {
+          if (typeof body.restrictedEnabled[k] === 'boolean') {
+            st.politeness.restrictedEnabled[k] = body.restrictedEnabled[k];
+          }
+        }
+      }
+      if (body.tosAcknowledged && typeof body.tosAcknowledged === 'object') {
+        for (const k of ['gmaps_browser', 'directory_capture']) {
+          if (typeof body.tosAcknowledged[k] === 'boolean') {
+            st.politeness.tosAcknowledged[k] = body.tosAcknowledged[k];
+          }
+        }
+      }
+      if (st.politeness.killSwitch) {
+        for (const rt of activeJobRuntimes.values()) rt.abortCtrl.abort();
+      }
+      scheduleSave();
+      appendAuditLog({
+        action: 'politeness_update',
+        actorName: body.actorName || 'Admin',
+        actorId: body.actorId || '',
+        detail: `KillSwitch=${st.politeness.killSwitch}, MaxConcurrent=${st.politeness.maxConcurrentJobs}, Delay=${st.politeness.requestDelayMs}ms`,
       });
+      sendJson(res, 200, { ok: true, politeness: st.politeness });
     } catch (err) {
-      if (!abortCtrl.signal.aborted) {
-        emit('stream_error', {
-          code: err?.code || 'UPSTREAM_ERROR',
-          message: err?.message || 'Live lead request failed.',
-          hint: err?.hint || 'Check network connectivity, rate limits, or API credentials in .env.',
-        });
-      }
-    } finally {
-      if (!res.writableEnded) res.end();
+      sendJson(res, 400, { ok: false, error: err.message });
     }
     return;
   }
 
-  // 4. GMB Chrome Extension Real-Time Webhook (Zantatech-style)
+  // 3. Background Discovery Job Management (Survives Refresh)
+  if (req.method === 'GET' && pathname === '/api/leads/jobs') {
+    sendJson(res, 200, { ok: true, jobs: getEngineState().jobs });
+    return;
+  }
+
+  if (req.method === 'POST' && pathname === '/api/leads/jobs') {
+    try {
+      const body = await readJsonBody(req);
+      const st = getEngineState();
+      if (st.politeness.killSwitch) {
+        sendJson(res, 423, { ok: false, error: 'Lead Engine is paused by the Admin Kill Switch.' });
+        return;
+      }
+      const runningCount = Array.from(activeJobRuntimes.values()).filter((r) => !r.done).length;
+      if (runningCount >= st.politeness.maxConcurrentJobs) {
+        sendJson(res, 429, {
+          ok: false,
+          error: `Max concurrent jobs reached (${st.politeness.maxConcurrentJobs}). Wait for an active job to finish or cancel it.`,
+        });
+        return;
+      }
+      const keyword = String(body.keyword || '').trim();
+      const location = String(body.location || '').trim();
+      if (!keyword) {
+        sendJson(res, 400, { ok: false, error: 'Keyword is required.' });
+        return;
+      }
+
+      const job = {
+        id: `job_${crypto.randomBytes(4).toString('hex')}`,
+        keyword,
+        location,
+        category: String(body.category || '').trim(),
+        sources: Array.isArray(body.sources) && body.sources.length > 0 ? body.sources : ['osm_live'],
+        missingWebsiteOnly: Boolean(body.missingWebsiteOnly),
+        status: 'running',
+        pct: 4,
+        totalFound: 0,
+        totalEnriched: 0,
+        sourceStatuses: {},
+        createdByUserId: String(body.createdByUserId || ''),
+        createdByName: String(body.createdByName || 'Team'),
+        createdAt: new Date().toISOString(),
+      };
+      st.jobs.unshift(job);
+      if (st.jobs.length > 60) st.jobs.length = 60;
+      scheduleSave();
+
+      // Launch asynchronously so HTTP returns immediately
+      setImmediate(() => {
+        runDiscoveryJob(job, body).catch((err) => {
+          console.error('[LeadEngine] Job crashed:', err);
+        });
+      });
+
+      sendJson(res, 202, { ok: true, jobId: job.id, job });
+    } catch (err) {
+      sendJson(res, 400, { ok: false, error: err.message });
+    }
+    return;
+  }
+
+  // Stream a specific job's two-stage SSE events
+  const streamMatch = pathname.match(/^\/api\/leads\/jobs\/([^/]+)\/stream$/);
+  if (req.method === 'GET' && streamMatch) {
+    const jobId = streamMatch[1];
+    initSse(res);
+    const rt = activeJobRuntimes.get(jobId);
+    const saved = getEngineState().jobs.find((j) => j.id === jobId);
+    if (!rt) {
+      if (saved) {
+        writeSse(res, 'job_done', { jobId, job: saved, elapsedMs: saved.elapsedMs || 0 });
+      } else {
+        writeSse(res, 'job_error', { jobId, message: 'Job not found.' });
+      }
+      res.end();
+      return;
+    }
+    // Replay buffered events so a refreshed tab catches right up
+    for (const ev of rt.replay) writeSse(res, ev.event, ev.data);
+    if (rt.done) {
+      res.end();
+      return;
+    }
+    rt.subscribers.add(res);
+    req.on('close', () => rt.subscribers.delete(res));
+    return;
+  }
+
+  // Cancel a running job
+  const cancelMatch = pathname.match(/^\/api\/leads\/jobs\/([^/]+)\/cancel$/);
+  if (req.method === 'POST' && cancelMatch) {
+    const jobId = cancelMatch[1];
+    const rt = activeJobRuntimes.get(jobId);
+    if (rt) rt.abortCtrl.abort();
+    const saved = getEngineState().jobs.find((j) => j.id === jobId);
+    if (saved && saved.status === 'running') {
+      saved.status = 'cancelled';
+      saved.completedAt = new Date().toISOString();
+      scheduleSave();
+    }
+    sendJson(res, 200, { ok: true, jobId, cancelled: true });
+    return;
+  }
+
+  // 4. Persistent SSE feed for Chrome Extension captures
+  if (req.method === 'GET' && pathname === '/api/leads/events') {
+    initSse(res);
+    liveSubscribers.add(res);
+    writeSse(res, 'connected', { ok: true, ts: new Date().toISOString() });
+    req.on('close', () => liveSubscribers.delete(res));
+    return;
+  }
+
+  // 5. Chrome Extension Capture Webhook (Maps + JustDial/IndiaMART/Sulekha)
   if (
     req.method === 'POST' &&
     (pathname === '/api/webhooks/gmb-extension' || pathname === '/api/v1/leads/gmb-ingest')
   ) {
-    const requiredKey = process.env.PATHIXO_EXT_API_KEY;
+    const st = getEngineState();
+    if (st.politeness.killSwitch) {
+      sendJson(res, 423, { ok: false, error: 'Lead Engine is paused by the Admin Kill Switch.' });
+      return;
+    }
     const providedKey = String(req.headers['x-pathixo-ext-key'] || '');
+    const requiredKey = process.env.PATHIXO_EXT_API_KEY;
     if (requiredKey && providedKey !== requiredKey) {
       sendJson(res, 401, { ok: false, error: 'Invalid X-Pathixo-Ext-Key header.' });
+      return;
+    }
+    if (!checkExtensionRateLimit(providedKey || req.socket.remoteAddress || 'anon')) {
+      sendJson(res, 429, { ok: false, error: 'Extension capture rate limit exceeded. Slow down briefly.' });
       return;
     }
 
     try {
       const body = await readJsonBody(req);
-      const rawLeads = Array.isArray(body.leads) ? body.leads : body.companyName ? [body] : [];
+      const rawLeads = Array.isArray(body.leads) ? body.leads.slice(0, 100) : body.companyName ? [body] : [];
       if (rawLeads.length === 0) {
-        sendJson(res, 400, { ok: false, error: 'No leads provided in payload.' });
+        sendJson(res, 400, { ok: false, error: 'No leads provided.' });
         return;
       }
 
-      const enriched = [];
+      const pageUrl = String(body.pageUrl || '');
+      const ingested = [];
+
       for (const r of rawLeads) {
+        const isDir = /justdial|indiamart|sulekha/i.test(String(r.source || pageUrl));
         const website = String(r.website || '').trim();
         const missingWebsite = r.missingWebsite ?? (!website || isSocialOnlyUrl(website));
-        const email = String(r.email || '').trim();
-        const emailStatus = email ? await checkEmailMx(email) : 'unverified';
-        const phone = String(r.phone || '').trim();
-        const lead = {
-          source: 'gmb_extension',
-          companyName: String(r.companyName || 'Unknown Business').trim(),
+        const phoneNorm = normalizePhone(r.phone || '', r.country || 'India');
+        const emailRaw = String(r.email || '').trim();
+        const ver = emailRaw ? await verifyEmailAddress(emailRaw, { isGuessed: false }) : null;
+        const prov = makeProvenance(
+          isDir ? 'Chrome Extension (Directory Page)' : 'Chrome Extension (Google Maps)',
+          r.sourceUrl || pageUrl,
+        );
+
+        let lead = {
+          source: isDir ? 'directory_capture' : 'gmb_extension',
+          companyName: String(r.companyName || '').trim(),
           contactName: String(r.contactName || '').trim(),
           jobTitle: String(r.jobTitle || '').trim(),
-          industry: String(r.gmbCategory || r.industry || 'Local Business').trim(),
+          industry: normalizeCategory(r.gmbCategory || r.industry || ''),
           employeeBand: '',
-          email,
-          phone,
+          email: emailRaw,
+          emailLabel: ver ? ver.label : undefined,
+          emailStatus: ver ? ver.status : 'unverified',
+          emailReason: ver ? ver.reason : '',
+          phone: phoneNorm.formatted,
+          phoneValid: phoneNorm.valid,
           website,
           domain: normalizeDomain(website),
-          linkedinUrl: '',
-          city: String(r.city || '').trim(),
+          city: normalizeCity(r.city || ''),
           stateName: String(r.stateName || '').trim(),
-          stateCode: String(r.stateCode || '').trim(),
           country: String(r.country || 'India').trim(),
           address: String(r.address || '').trim(),
+          openingHours: String(r.openingHours || '').trim(),
           gmbPlaceId: r.gmbPlaceId ? String(r.gmbPlaceId) : undefined,
-          gmbCategory: r.gmbCategory ? String(r.gmbCategory) : undefined,
+          gmbCategory: normalizeCategory(r.gmbCategory || ''),
           gmbRating: typeof r.gmbRating === 'number' ? r.gmbRating : undefined,
           gmbReviewCount: typeof r.gmbReviewCount === 'number' ? r.gmbReviewCount : undefined,
           missingWebsite: Boolean(missingWebsite),
-          emailStatus,
-          phoneValid: phone.replace(/\D/g, '').length >= 8,
-          sourceTag: 'GMB Chrome Extension (Live Webhook)',
+          sourceTag: isDir ? 'Directory Capture (Extension)' : 'Google Maps (Chrome Extension)',
+          sourceUrl: r.sourceUrl || pageUrl,
+          capturedAt: prov.capturedAt,
+          fieldSources: {
+            companyName: prov,
+            ...(phoneNorm.formatted ? { phone: prov } : {}),
+            ...(website ? { website: prov } : {}),
+            ...(r.gmbRating ? { gmbRating: prov } : {}),
+            ...(r.address ? { address: prov } : {}),
+          },
+          purpose: 'User-initiated B2B capture via Chrome Extension (DPDP Act 2023)',
         };
-        enriched.push(lead);
-        broadcastEvent('webhook_lead', { lead, receivedAt: new Date().toISOString() });
+        if (!lead.companyName) continue;
+
+        // Optional Stage 2 quick website enrichment for captured leads
+        if (body.enrichWeb !== false && lead.website && !lead.missingWebsite && getRemainingDailyCap('website_enricher').remaining > 0) {
+          const patch = await enrichLeadFromWebsite(lead, {});
+          lead = { ...lead, ...patch };
+          incrementDailyUsage('website_enricher', 1);
+        }
+
+        incrementDailyUsage('gmb_extension', 1);
+        ingested.push(lead);
+        broadcastGlobal('webhook_lead', { lead, receivedAt: new Date().toISOString() });
       }
 
       lastWebhookAt = new Date().toISOString();
-      totalWebhookLeads += enriched.length;
-      sendJson(res, 200, {
-        ok: true,
-        ingested: enriched.length,
-        broadcastSubscribers: liveSubscribers.size,
+      totalWebhookLeads += ingested.length;
+      appendAuditLog({
+        action: 'extension_capture',
+        actorName: body.actorName || 'Chrome Extension',
+        detail: `Captured ${ingested.length} lead(s) from ${pageUrl || 'browser page'}`,
+        count: ingested.length,
       });
+
+      sendJson(res, 200, { ok: true, ingested: ingested.length, broadcastSubscribers: liveSubscribers.size });
     } catch (err) {
-      sendJson(res, 400, { ok: false, error: err?.message || 'Failed to process webhook payload.' });
+      sendJson(res, 400, { ok: false, error: err.message });
     }
     return;
   }
 
-  // 5. Real DNS MX Verification Endpoint for Imported Excel/CSV/JSON Leads
-  if (req.method === 'POST' && pathname === '/api/leads/verify-mx') {
+  // 6. Single Paste-a-URL Import (Directory or Business Website, obeys robots.txt)
+  if (req.method === 'POST' && pathname === '/api/leads/import-url') {
+    try {
+      const body = await readJsonBody(req);
+      const rawUrl = String(body.url || '').trim();
+      const lead = await directoryCaptureSource.importSingleUrl(rawUrl);
+      const enriched = lead.website ? await enrichLeadFromWebsite(lead, {}) : {};
+      const finalLead = { ...lead, ...enriched };
+      appendAuditLog({
+        action: 'url_import',
+        actorName: body.actorName || 'User',
+        actorId: body.actorId || '',
+        detail: `Imported URL: ${rawUrl}`,
+        count: 1,
+      });
+      sendJson(res, 200, { ok: true, lead: finalLead });
+    } catch (err) {
+      sendJson(res, 400, { ok: false, code: err?.code || 'URL_IMPORT_ERROR', error: err.message });
+    }
+    return;
+  }
+
+  // 7. Self-Hosted Email Verification (verified | risky | guess | invalid)
+  if (req.method === 'POST' && (pathname === '/api/leads/verify-emails' || pathname === '/api/leads/verify-mx')) {
     try {
       const body = await readJsonBody(req);
       const emails = Array.isArray(body.emails) ? body.emails.slice(0, 100) : [];
+      const details = {};
       const results = {};
       await Promise.all(
         emails.map(async (em) => {
-          results[String(em).toLowerCase()] = await checkEmailMx(em);
+          const v = await verifyEmailAddress(em, { isGuessed: false });
+          const key = String(em).toLowerCase();
+          details[key] = v;
+          results[key] = v.status;
         }),
       );
-      sendJson(res, 200, { ok: true, results });
+      sendJson(res, 200, { ok: true, results, details });
     } catch (err) {
-      sendJson(res, 400, { ok: false, error: err?.message || 'MX check failed.' });
+      sendJson(res, 400, { ok: false, error: err.message });
+    }
+    return;
+  }
+
+  // 8. Compliance Audit Log
+  if (req.method === 'GET' && pathname === '/api/leads/audit') {
+    sendJson(res, 200, { ok: true, logs: getEngineState().auditLogs });
+    return;
+  }
+
+  if (req.method === 'POST' && pathname === '/api/leads/audit') {
+    try {
+      const body = await readJsonBody(req);
+      const entry = appendAuditLog({
+        action: body.action || 'info',
+        actorName: body.actorName || 'User',
+        actorId: body.actorId || '',
+        detail: String(body.detail || ''),
+        count: Number(body.count) || 0,
+      });
+      sendJson(res, 201, { ok: true, entry });
+    } catch (err) {
+      sendJson(res, 400, { ok: false, error: err.message });
     }
     return;
   }
@@ -697,19 +720,16 @@ const server = http.createServer(async (req, res) => {
   sendJson(res, 404, { ok: false, error: `Unknown endpoint: ${req.method} ${pathname}` });
 });
 
-// Keep SSE subscribers alive across proxies
 setInterval(() => {
-  broadcastEvent('ping', { ts: new Date().toISOString() });
+  broadcastGlobal('ping', { ts: new Date().toISOString() });
 }, 25_000).unref();
 
 server.listen(PORT, '127.0.0.1', () => {
-  console.log(`[Pathixo Live Lead Gateway] Running on http://127.0.0.1:${PORT}`);
-  console.log(`  GET  /api/leads/status`);
-  console.log(`  GET  /api/leads/events            (SSE live webhook feed)`);
-  console.log(`  GET  /api/leads/stream            (SSE live search stream)`);
-  console.log(`  POST /api/webhooks/gmb-extension  (Zantatech-style Chrome Ext webhook)`);
-  console.log(`  POST /api/leads/verify-mx         (Real DNS MX verification)`);
-  console.log(`  Apollo API:     ${process.env.APOLLO_API_KEY ? 'READY' : 'KEY_REQUIRED (APOLLO_API_KEY)'}`);
-  console.log(`  Outscraper API: ${process.env.OUTSCRAPER_API_KEY ? 'READY' : 'KEY_REQUIRED (OUTSCRAPER_API_KEY)'}`);
-  console.log(`  OSM / Sellbird: READY (free, zero API key required)`);
+  console.log(`[Pathixo Self-Hosted Lead Engine] http://127.0.0.1:${PORT} (ZERO Paid API Keys)`);
+  console.log(`  OpenStreetMap (SAFE):        READY (Overpass + Nominatim, cached & throttled)`);
+  console.log(`  Website Enricher (SAFE):     READY (obeys robots.txt, buying signals & Pathixo fit)`);
+  console.log(`  Email Verifier (SAFE):       READY (verified / risky / guess / invalid, real DNS MX)`);
+  console.log(`  Chrome Extension (SAFE):     POST /api/webhooks/gmb-extension`);
+  console.log(`  Google Maps (RESTRICTED):    Disabled by default (Admin toggle + ToS notice)`);
+  console.log(`  Directories (RESTRICTED):    Extension / single-URL only (no bulk crawl)`);
 });

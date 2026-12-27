@@ -1,26 +1,53 @@
-// Real-Time SSE Client & Connector Health Types for Pathixo Live Lead Gateway
+// Real-Time SSE Client for Pathixo Self-Hosted Lead Engine (ZERO Paid API Keys)
 
-import type { EmailVerificationStatus, LeadSource } from './crm';
+import type {
+  EmailLabel,
+  EmailVerificationStatus,
+  FieldProvenance,
+  LeadSocials,
+  LeadSource,
+} from './crm';
 
-export interface ConnectorInfo {
-  id: 'osm_live' | 'sellbird_live' | 'apollo_api' | 'gmaps_bulk' | 'gmb_extension';
+export type EngineSourceId = 'osm_live' | 'gmaps_browser' | 'directory_capture' | 'gmb_extension';
+
+export interface EngineSourceInfo {
+  id: EngineSourceId;
   label: string;
-  status: 'ready' | 'key_required';
-  requiresKey: boolean;
-  envKey: string | null;
+  riskLevel: 'safe' | 'restricted';
+  rateLimit: { minDelayMs: number; dailyCap: number; maxPerSearch: number };
+  status: 'ready' | 'disabled' | 'unavailable' | 'paused_kill_switch';
   detail: string;
+  tosNotice: string | null;
+  dailyUsed: number;
+  dailyCap: number;
+  dailyRemaining: number;
+}
+
+export interface PolitenessConfig {
+  killSwitch: boolean;
+  maxConcurrentJobs: number;
+  requestDelayMs: number;
+  dailyCaps: Record<string, number>;
+  restrictedEnabled: { gmaps_browser: boolean; directory_capture: boolean };
+  tosAcknowledged: { gmaps_browser: boolean; directory_capture: boolean };
+  extensionRateLimitPerMin: number;
 }
 
 export interface LiveGatewayStatus {
   ok: boolean;
+  engine: string;
   uptimeSec: number;
+  activeJobs: number;
   sseSubscribers: number;
   lastWebhookAt: string | null;
   totalWebhookLeads: number;
-  connectors: Record<ConnectorInfo['id'], ConnectorInfo>;
+  politeness: PolitenessConfig;
+  sources: Record<EngineSourceId, EngineSourceInfo>;
 }
 
 export interface LiveLeadPayload {
+  tempKey?: string;
+  stage?: 1 | 2;
   source: LeadSource;
   companyName: string;
   contactName?: string;
@@ -28,10 +55,16 @@ export interface LiveLeadPayload {
   industry?: string;
   employeeBand?: string;
   email?: string;
+  emailLabel?: EmailLabel;
+  emailReason?: string;
+  emailStatus?: EmailVerificationStatus;
   phone?: string;
+  phoneValid?: boolean;
   website?: string;
   domain?: string;
-  linkedinUrl?: string;
+  whatsappUrl?: string;
+  socials?: LeadSocials;
+  openingHours?: string;
   city?: string;
   stateName?: string;
   stateCode?: string;
@@ -42,26 +75,50 @@ export interface LiveLeadPayload {
   gmbRating?: number;
   gmbReviewCount?: number;
   missingWebsite?: boolean;
-  emailStatus?: EmailVerificationStatus;
-  phoneValid?: boolean;
+  buyingSignals?: string[];
+  pathixoFit?: string;
+  pathixoFitReasons?: string[];
   sourceTag?: string;
+  sourceUrl?: string;
+  capturedAt?: string;
+  fieldSources?: Record<string, FieldProvenance>;
+  purpose?: string;
 }
 
-export interface LiveStreamProgress {
-  jobId: string;
-  stage: string;
-  pct: number;
-  scanned?: number;
-  found?: number;
+export interface EngineJobSourceStatus {
+  status: 'running' | 'completed' | 'capped' | 'captcha_paused' | 'disabled' | 'error';
+  found: number;
+  code?: string;
   message: string;
 }
 
-export interface LiveStreamCallbacks {
-  onStart?: (data: { jobId: string; source: string; keyword: string; location: string; startedAt: string }) => void;
-  onProgress?: (data: LiveStreamProgress) => void;
-  onLead?: (data: { jobId: string; lead: LiveLeadPayload; index: number; total: number }) => void;
-  onError?: (data: { jobId?: string; code: string; message: string; hint?: string }) => void;
-  onDone?: (data: { jobId: string; totalStreamed: number; elapsedMs: number; source: string }) => void;
+export interface EngineJob {
+  id: string;
+  keyword: string;
+  location: string;
+  category: string;
+  sources: string[];
+  missingWebsiteOnly: boolean;
+  status: 'running' | 'completed' | 'cancelled';
+  pct: number;
+  totalFound: number;
+  totalEnriched: number;
+  elapsedMs?: number;
+  sourceStatuses: Record<string, EngineJobSourceStatus>;
+  createdByUserId: string;
+  createdByName: string;
+  createdAt: string;
+  completedAt?: string;
+}
+
+export interface AuditLogEntry {
+  id: string;
+  action: string;
+  actorName: string;
+  actorId?: string;
+  detail: string;
+  count: number;
+  timestamp: string;
 }
 
 export async function fetchLiveGatewayStatus(signal?: AbortSignal): Promise<LiveGatewayStatus | null> {
@@ -74,83 +131,138 @@ export async function fetchLiveGatewayStatus(signal?: AbortSignal): Promise<Live
   }
 }
 
-export function startLiveLeadStream(
-  params: {
-    source: 'osm_live' | 'sellbird_live' | 'apollo_api' | 'gmaps_bulk';
-    keyword: string;
-    location: string;
-    industry?: string;
-    limit?: number;
-    missingWebsiteOnly?: boolean;
+export async function updatePolitenessConfig(
+  patch: Partial<PolitenessConfig> & { actorName?: string; actorId?: string },
+): Promise<PolitenessConfig | null> {
+  try {
+    const res = await fetch('/api/leads/politeness', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    return data?.politeness ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchEngineJobs(): Promise<EngineJob[]> {
+  try {
+    const res = await fetch('/api/leads/jobs', { cache: 'no-store' });
+    if (!res.ok) return [];
+    const data = await res.json();
+    return Array.isArray(data?.jobs) ? data.jobs : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function createDiscoveryJob(params: {
+  keyword: string;
+  location: string;
+  category?: string;
+  sources: string[];
+  maxResults?: number;
+  missingWebsiteOnly?: boolean;
+  enrichWeb?: boolean;
+  createdByUserId?: string;
+  createdByName?: string;
+}): Promise<{ ok: true; job: EngineJob } | { ok: false; error: string }> {
+  try {
+    const res = await fetch('/api/leads/jobs', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params),
+    });
+    const data = await res.json();
+    if (!res.ok || !data?.ok) {
+      return { ok: false, error: data?.error || `HTTP ${res.status}` };
+    }
+    return { ok: true, job: data.job };
+  } catch {
+    return {
+      ok: false,
+      error: 'Lead Engine server is offline. Start it with `npm run dev:server`.',
+    };
+  }
+}
+
+export async function cancelDiscoveryJob(jobId: string): Promise<void> {
+  try {
+    await fetch(`/api/leads/jobs/${encodeURIComponent(jobId)}/cancel`, { method: 'POST' });
+  } catch {
+    // ignore
+  }
+}
+
+export function streamDiscoveryJob(
+  jobId: string,
+  handlers: {
+    onStage1?: (data: { jobId: string; lead: LiveLeadPayload; pct: number }) => void;
+    onStage2?: (data: { jobId: string; tempKey: string; lead: LiveLeadPayload; pct: number }) => void;
+    onSourceStatus?: (data: { jobId: string; sourceId: string } & EngineJobSourceStatus) => void;
+    onProgress?: (data: { jobId: string; stage: number; pct: number; message: string }) => void;
+    onDone?: (data: { jobId: string; job: EngineJob; elapsedMs: number }) => void;
+    onCancelled?: (data: { jobId: string; job: EngineJob }) => void;
+    onError?: (msg: string) => void;
   },
-  callbacks: LiveStreamCallbacks,
 ): () => void {
-  const qs = new URLSearchParams({
-    source: params.source,
-    keyword: params.keyword,
-    location: params.location,
-    industry: params.industry || '',
-    limit: String(params.limit || 25),
-    missingWebsiteOnly: params.missingWebsiteOnly ? 'true' : 'false',
-  });
-
-  const es = new EventSource(`/api/leads/stream?${qs.toString()}`);
-  let finished = false;
-
+  const es = new EventSource(`/api/leads/jobs/${encodeURIComponent(jobId)}/stream`);
+  let closed = false;
   const close = () => {
-    finished = true;
+    closed = true;
     es.close();
   };
 
-  es.addEventListener('start', (ev) => {
+  es.addEventListener('lead_stage1', (ev) => {
     try {
-      callbacks.onStart?.(JSON.parse((ev as MessageEvent).data));
+      handlers.onStage1?.(JSON.parse((ev as MessageEvent).data));
     } catch {
-      // ignore malformed event
+      // ignore
     }
   });
-
+  es.addEventListener('lead_stage2', (ev) => {
+    try {
+      handlers.onStage2?.(JSON.parse((ev as MessageEvent).data));
+    } catch {
+      // ignore
+    }
+  });
+  es.addEventListener('source_status', (ev) => {
+    try {
+      handlers.onSourceStatus?.(JSON.parse((ev as MessageEvent).data));
+    } catch {
+      // ignore
+    }
+  });
   es.addEventListener('progress', (ev) => {
     try {
-      callbacks.onProgress?.(JSON.parse((ev as MessageEvent).data));
+      handlers.onProgress?.(JSON.parse((ev as MessageEvent).data));
     } catch {
       // ignore
     }
   });
-
-  es.addEventListener('lead', (ev) => {
+  es.addEventListener('job_done', (ev) => {
     try {
-      callbacks.onLead?.(JSON.parse((ev as MessageEvent).data));
-    } catch {
-      // ignore
-    }
-  });
-
-  es.addEventListener('stream_error', (ev) => {
-    try {
-      callbacks.onError?.(JSON.parse((ev as MessageEvent).data));
-    } catch {
-      callbacks.onError?.({ code: 'STREAM_ERROR', message: 'Live stream reported an error.' });
-    }
-    close();
-  });
-
-  es.addEventListener('done', (ev) => {
-    try {
-      callbacks.onDone?.(JSON.parse((ev as MessageEvent).data));
+      handlers.onDone?.(JSON.parse((ev as MessageEvent).data));
     } catch {
       // ignore
     }
     close();
   });
-
+  es.addEventListener('job_cancelled', (ev) => {
+    try {
+      handlers.onCancelled?.(JSON.parse((ev as MessageEvent).data));
+    } catch {
+      // ignore
+    }
+    close();
+  });
   es.onerror = () => {
-    if (finished) return;
-    callbacks.onError?.({
-      code: 'GATEWAY_OFFLINE',
-      message: 'Live Lead Gateway is offline or unreachable at /api/leads/stream.',
-      hint: 'Start the real-time backend with `npm run dev:server` in a terminal.',
-    });
+    if (closed) return;
+    handlers.onError?.('Lost SSE connection to Pathixo Lead Engine.');
     close();
   };
 
@@ -162,11 +274,7 @@ export function subscribeLiveWebhookEvents(handlers: {
   onConnectionChange?: (connected: boolean) => void;
 }): () => void {
   const es = new EventSource('/api/leads/events');
-
-  es.addEventListener('connected', () => {
-    handlers.onConnectionChange?.(true);
-  });
-
+  es.addEventListener('connected', () => handlers.onConnectionChange?.(true));
   es.addEventListener('webhook_lead', (ev) => {
     try {
       const data = JSON.parse((ev as MessageEvent).data);
@@ -175,31 +283,74 @@ export function subscribeLiveWebhookEvents(handlers: {
       // ignore
     }
   });
-
-  es.onerror = () => {
-    handlers.onConnectionChange?.(false);
-  };
-
+  es.onerror = () => handlers.onConnectionChange?.(false);
   return () => {
     handlers.onConnectionChange?.(false);
     es.close();
   };
 }
 
-export async function verifyEmailsMxLive(
+export async function importSingleUrlLead(
+  url: string,
+  actor?: { name: string; id: string },
+): Promise<{ ok: true; lead: LiveLeadPayload } | { ok: false; error: string }> {
+  try {
+    const res = await fetch('/api/leads/import-url', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url, actorName: actor?.name, actorId: actor?.id }),
+    });
+    const data = await res.json();
+    if (!res.ok || !data?.ok) return { ok: false, error: data?.error || `HTTP ${res.status}` };
+    return { ok: true, lead: data.lead };
+  } catch {
+    return { ok: false, error: 'Lead Engine server is offline (`npm run dev:server`).' };
+  }
+}
+
+export async function verifyEmailsLive(
   emails: string[],
-): Promise<Record<string, EmailVerificationStatus> | null> {
+): Promise<Record<string, { label: EmailLabel; status: EmailVerificationStatus; reason: string }> | null> {
   if (emails.length === 0) return {};
   try {
-    const res = await fetch('/api/leads/verify-mx', {
+    const res = await fetch('/api/leads/verify-emails', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ emails }),
     });
     if (!res.ok) return null;
     const data = await res.json();
-    return data?.results ?? null;
+    return data?.details ?? null;
   } catch {
     return null;
+  }
+}
+
+export async function fetchAuditLogs(): Promise<AuditLogEntry[]> {
+  try {
+    const res = await fetch('/api/leads/audit', { cache: 'no-store' });
+    if (!res.ok) return [];
+    const data = await res.json();
+    return Array.isArray(data?.logs) ? data.logs : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function postAuditEvent(entry: {
+  action: string;
+  actorName: string;
+  actorId?: string;
+  detail: string;
+  count?: number;
+}): Promise<void> {
+  try {
+    await fetch('/api/leads/audit', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(entry),
+    });
+  } catch {
+    // non-fatal when offline
   }
 }

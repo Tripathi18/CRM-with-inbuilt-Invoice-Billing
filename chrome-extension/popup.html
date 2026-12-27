@@ -1,0 +1,28 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>Pathixo Lead Capture</title>
+    <style>
+      body { font-family: system-ui, sans-serif; width: 300px; margin: 0; padding: 14px; background: #0f172a; color: #f8fafc; }
+      h1 { font-size: 14px; margin: 0 0 4px; }
+      p { font-size: 11px; color: #94a3b8; margin: 0 0 12px; }
+      label { display: block; font-size: 10px; font-weight: 700; text-transform: uppercase; color: #94a3b8; margin: 8px 0 4px; }
+      input { width: 100%; box-sizing: border-box; padding: 7px 9px; border-radius: 8px; border: 1px solid #334155; background: #1e293b; color: #fff; font-size: 12px; }
+      button { width: 100%; margin-top: 12px; padding: 9px; border: 0; border-radius: 8px; background: #00a39b; color: #041817; font-weight: 800; font-size: 12px; cursor: pointer; }
+      button:disabled { opacity: 0.6; cursor: wait; }
+      #status { margin-top: 10px; font-size: 11px; line-height: 1.4; color: #cbd5e1; }
+    </style>
+  </head>
+  <body>
+    <h1>Pathixo Lead Capture</h1>
+    <p>Send visible Google Maps / Directory listings straight to your self-hosted CRM.</p>
+    <label for="apiUrl">Pathixo Lead Engine URL</label>
+    <input id="apiUrl" placeholder="http://127.0.0.1:8787" />
+    <label for="extKey">X-Pathixo-Ext-Key</label>
+    <input id="extKey" placeholder="Paste your revocable key" />
+    <button id="captureBtn">Capture Visible Results</button>
+    <div id="status"></div>
+    <script src="popup.js"></script>
+  </body>
+</html>

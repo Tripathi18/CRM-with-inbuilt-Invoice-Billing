@@ -12,10 +12,12 @@ import {
 } from '../domain/auth';
 import {
   DEAL_STAGES,
+  canSendOutreachToLead,
   computeDedupFingerprint,
   deduplicateIncomingLeads,
   isValidEmailSyntax,
   normalizeDomain,
+  normalizePhoneIN,
   pickRoundRobinOwner,
   renderOutreachTemplate,
   scoreLeadDeterministic,
@@ -181,6 +183,12 @@ interface AppContextValue {
     gmbReviewCount?: number;
   }) => void;
   ingestStreamedLead: (payload: LiveLeadPayload, jobId?: string) => void;
+  deleteLeads: (leadIds: string[]) => void;
+  bulkAssignLeads: (leadIds: string[], ownerUserId: string) => void;
+  bulkTagLeads: (leadIds: string[], tag: string) => void;
+  toggleLeadDnc: (leadId: string) => void;
+  bulkConvertLeadsToPipeline: (leadIds: string[]) => void;
+  mergeDuplicateLead: (keepId: string, dropId: string) => void;
   importMappedLeads: (
     rows: MappedPreviewRow[],
     source: LeadSource,
@@ -1766,7 +1774,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const missingWebsite =
         payload.missingWebsite ?? (!rawWebsite || /facebook\.com|instagram\.com|linktr\.ee/i.test(rawWebsite));
       const email = (payload.email || '').trim();
-      const phone = (payload.phone || '').trim();
+      const phone = normalizePhoneIN(payload.phone || '');
       const emailStatus =
         payload.emailStatus || (email && isValidEmailSyntax(email) ? 'syntax_ok' : 'unverified');
       const phoneValid = payload.phoneValid ?? phone.replace(/\D/g, '').length >= 8;
@@ -1781,9 +1789,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           gmbReviewCount: payload.gmbReviewCount,
           gmbRating: payload.gmbRating,
           emailStatus,
+          emailLabel: payload.emailLabel,
           phoneValid,
           industry: payload.industry,
           jobTitle: payload.jobTitle,
+          buyingSignals: payload.buyingSignals,
         });
 
         const candidate: Lead = {
@@ -1791,6 +1801,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           source: payload.source,
           scrapingJobId: jobId,
           sourceTag: payload.sourceTag,
+          sourceUrl: payload.sourceUrl,
+          capturedAt: payload.capturedAt || now,
+          fieldSources: payload.fieldSources,
           ownerUserId: owner?.id ?? currentUser?.id,
           ownerName: owner?.name ?? currentUser?.name,
           companyName: payload.companyName.trim(),
@@ -1799,10 +1812,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           industry: (payload.industry || 'Local Business').trim(),
           employeeBand: (payload.employeeBand || '').trim(),
           email,
+          emailLabel: payload.emailLabel,
+          emailReason: payload.emailReason,
           phone,
           website: rawWebsite,
           domain: payload.domain || normalizeDomain(rawWebsite),
-          linkedinUrl: (payload.linkedinUrl || '').trim(),
+          linkedinUrl: '',
+          whatsappUrl: payload.whatsappUrl,
+          socials: payload.socials,
+          openingHours: payload.openingHours,
+          buyingSignals: payload.buyingSignals,
+          pathixoFit: payload.pathixoFit,
+          pathixoFitReasons: payload.pathixoFitReasons,
+          purpose: payload.purpose || 'B2B business discovery (DPDP Act 2023 public business record)',
           city: (payload.city || '').trim(),
           stateName: (payload.stateName || '').trim(),
           stateCode: (payload.stateCode || '').trim(),
@@ -1817,6 +1839,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           dedupFingerprint: computeDedupFingerprint({
             gmbPlaceId: payload.gmbPlaceId,
             email,
+            phone,
             domain: payload.domain || rawWebsite,
             companyName: payload.companyName,
             city: payload.city,
@@ -1825,43 +1848,54 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           phoneValid,
           leadScore: scored.score,
           scoreReasons: scored.reasons,
-          status: 'enriched',
+          status: payload.stage === 2 ? 'enriched' : 'enriching',
           doNotContact: false,
           createdAt: now,
           updatedAt: now,
         };
 
         const { merged, addedCount, dedupedCount } = deduplicateIncomingLeads(prev.leads, [candidate]);
-        const nextOutbox: OutboxMessage[] =
-          addedCount > 0 && candidate.leadScore >= 70 && candidate.email
-            ? [
-                {
-                  id: generateId('obx'),
-                  leadId: candidate.id,
-                  recipientName: candidate.contactName || candidate.companyName,
-                  recipientEmail: candidate.email,
-                  companyName: candidate.companyName,
-                  channel: 'email',
-                  stepLabel: 'Step 1 · Auto-Queued Outreach (Live)',
-                  subject: renderOutreachTemplate(
-                    candidate.missingWebsite
-                      ? 'Helping {{company}} capture more online leads in {{city}}'
-                      : 'Quick growth idea for {{company}}',
-                    candidate,
-                    candidate.ownerName || 'Pathixo Team',
-                  ),
-                  body: renderOutreachTemplate(
-                    'Hi {{firstName}},\n\nI discovered {{company}} in {{city}} and wanted to share a tailored idea from Pathixo Private Limited.\n\nWould a quick 5-minute walkthrough help?\n\nBest,\n{{senderName}}\nPathixo Private Limited',
-                    candidate,
-                    candidate.ownerName || 'Pathixo Team',
-                  ),
-                  status: 'pending_approval',
-                  ownerName: candidate.ownerName || 'Sales Team',
-                  createdAt: now,
-                },
-                ...prev.outbox,
-              ]
-            : prev.outbox;
+        const targetLead = merged[0];
+
+        // DPDP + Email Safety: NEVER auto-queue outreach to guess, invalid, or DNC leads
+        const alreadyQueued = prev.outbox.some(
+          (m) => m.recipientEmail.toLowerCase() === candidate.email.toLowerCase() && candidate.email.length > 0,
+        );
+        const safeToQueue =
+          payload.stage === 2 &&
+          !alreadyQueued &&
+          candidate.leadScore >= 60 &&
+          canSendOutreachToLead(targetLead || candidate);
+
+        const nextOutbox: OutboxMessage[] = safeToQueue
+          ? [
+              {
+                id: generateId('obx'),
+                leadId: candidate.id,
+                recipientName: candidate.contactName || candidate.companyName,
+                recipientEmail: candidate.email,
+                companyName: candidate.companyName,
+                channel: 'email',
+                stepLabel: 'Step 1 · Approval Required (DPDP Safe)',
+                subject: renderOutreachTemplate(
+                  candidate.missingWebsite
+                    ? 'Helping {{company}} capture more online leads in {{city}}'
+                    : 'Automation & growth idea for {{company}}',
+                  candidate,
+                  candidate.ownerName || 'Pathixo Team',
+                ),
+                body: renderOutreachTemplate(
+                  `Hi {{firstName}},\n\nI found {{company}} in {{city}}.\n${candidate.pathixoFit ? `Quick note: ${candidate.pathixoFit}\n` : ''}\nWould a brief 5-minute walkthrough from Pathixo Private Limited be helpful?\n\nBest,\n{{senderName}}\nPathixo Private Limited\n(Reply STOP anytime to opt out.)`,
+                  candidate,
+                  candidate.ownerName || 'Pathixo Team',
+                ),
+                status: 'pending_approval',
+                ownerName: candidate.ownerName || 'Sales Team',
+                createdAt: now,
+              },
+              ...prev.outbox,
+            ]
+          : prev.outbox;
 
         return {
           ...prev,
@@ -1873,11 +1907,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 j.id === jobId
                   ? {
                       ...j,
-                      totalScraped: j.totalScraped + 1,
+                      totalScraped: j.totalScraped + (payload.stage === 1 ? 1 : 0),
                       totalDeduped: j.totalDeduped + dedupedCount,
                       totalVerified:
                         j.totalVerified +
-                        (addedCount > 0 && (emailStatus === 'mx_valid' || emailStatus === 'smtp_verified') ? 1 : 0),
+                        (payload.emailLabel === 'verified' ? 1 : 0),
                     }
                   : j,
               )
@@ -1886,6 +1920,152 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       });
     },
     [currentUser],
+  );
+
+  const deleteLeads = useCallback(
+    (leadIds: string[]) => {
+      const idSet = new Set(leadIds);
+      setDb((prev) => ({
+        ...prev,
+        leads: prev.leads.filter((l) => !idSet.has(l.id)),
+        outbox: prev.outbox.filter((m) => !m.leadId || !idSet.has(m.leadId)),
+      }));
+      pushToast({ type: 'success', title: `Deleted ${leadIds.length} lead(s) (DPDP erasure)` });
+    },
+    [pushToast],
+  );
+
+  const bulkAssignLeads = useCallback(
+    (leadIds: string[], ownerUserId: string) => {
+      const idSet = new Set(leadIds);
+      setDb((prev) => {
+        const owner = prev.users.find((u) => u.id === ownerUserId);
+        if (!owner) return prev;
+        return {
+          ...prev,
+          leads: prev.leads.map((l) =>
+            idSet.has(l.id) ? { ...l, ownerUserId: owner.id, ownerName: owner.name, updatedAt: new Date().toISOString() } : l,
+          ),
+        };
+      });
+      pushToast({ type: 'success', title: `Assigned ${leadIds.length} lead(s)` });
+    },
+    [pushToast],
+  );
+
+  const bulkTagLeads = useCallback(
+    (leadIds: string[], tag: string) => {
+      const clean = tag.trim();
+      if (!clean) return;
+      const idSet = new Set(leadIds);
+      setDb((prev) => ({
+        ...prev,
+        leads: prev.leads.map((l) =>
+          idSet.has(l.id)
+            ? { ...l, tags: Array.from(new Set([...(l.tags || []), clean])), updatedAt: new Date().toISOString() }
+            : l,
+        ),
+      }));
+      pushToast({ type: 'success', title: `Tagged ${leadIds.length} lead(s) with "${clean}"` });
+    },
+    [pushToast],
+  );
+
+  const toggleLeadDnc = useCallback((leadId: string) => {
+    setDb((prev) => ({
+      ...prev,
+      leads: prev.leads.map((l) =>
+        l.id === leadId ? { ...l, doNotContact: !l.doNotContact, sequencePaused: !l.doNotContact, updatedAt: new Date().toISOString() } : l,
+      ),
+      outbox: prev.outbox.map((m) =>
+        m.leadId === leadId && m.status === 'pending_approval' ? { ...m, status: 'skipped' as const } : m,
+      ),
+    }));
+  }, []);
+
+  const mergeDuplicateLead = useCallback(
+    (keepId: string, dropId: string) => {
+      setDb((prev) => {
+        const keep = prev.leads.find((l) => l.id === keepId);
+        const drop = prev.leads.find((l) => l.id === dropId);
+        if (!keep || !drop) return prev;
+        const merged: Lead = {
+          ...keep,
+          email: keep.email || drop.email,
+          emailLabel: keep.emailLabel || drop.emailLabel,
+          phone: keep.phone || drop.phone,
+          phoneValid: keep.phoneValid || drop.phoneValid,
+          website: keep.website || drop.website,
+          domain: keep.domain || drop.domain,
+          contactName: keep.contactName || drop.contactName,
+          address: keep.address || drop.address,
+          whatsappUrl: keep.whatsappUrl || drop.whatsappUrl,
+          socials: { ...(drop.socials || {}), ...(keep.socials || {}) },
+          buyingSignals: Array.from(new Set([...(keep.buyingSignals || []), ...(drop.buyingSignals || [])])),
+          pathixoFit: keep.pathixoFit || drop.pathixoFit,
+          fieldSources: { ...(drop.fieldSources || {}), ...(keep.fieldSources || {}) },
+          gmbRating: keep.gmbRating ?? drop.gmbRating,
+          gmbReviewCount: keep.gmbReviewCount ?? drop.gmbReviewCount,
+          updatedAt: new Date().toISOString(),
+        };
+        const rescored = scoreLeadDeterministic(merged);
+        merged.leadScore = rescored.score;
+        merged.scoreReasons = rescored.reasons;
+        return {
+          ...prev,
+          leads: prev.leads.filter((l) => l.id !== dropId).map((l) => (l.id === keepId ? merged : l)),
+        };
+      });
+      pushToast({ type: 'success', title: 'Duplicate leads merged cleanly' });
+    },
+    [pushToast],
+  );
+
+  const bulkConvertLeadsToPipeline = useCallback(
+    (leadIds: string[]) => {
+      const idSet = new Set(leadIds);
+      const now = new Date().toISOString();
+      let converted = 0;
+      setDb((prev) => {
+        const newDeals: Deal[] = [];
+        const nextLeads = prev.leads.map((l) => {
+          if (!idSet.has(l.id) || l.dealId) return l;
+          const dealId = generateId('dl');
+          converted += 1;
+          newDeals.push({
+            id: dealId,
+            primaryLeadId: l.id,
+            title: `${l.companyName} — ${l.missingWebsite ? 'Website & Automation' : 'AI Growth Suite'}`,
+            accountName: l.companyName,
+            contactName: l.contactName || l.companyName,
+            contactEmail: l.email,
+            revenueStream: 'services',
+            stage: 'qualified',
+            valueInr: l.missingWebsite ? 65000 : 120000,
+            currencyCode: 'INR',
+            probabilityPct: 25,
+            ownerUserId: l.ownerUserId || currentUser?.id || 'usr_admin_01',
+            ownerName: l.ownerName || currentUser?.name || 'Admin',
+            expectedCloseDate: addDaysISO(todayISO(), 21),
+            activities: [
+              {
+                id: generateId('act'),
+                type: 'note',
+                message: `Converted from Lead (${l.sourceTag || l.source}).`,
+                actorName: currentUser?.name || 'System',
+                timestamp: now,
+              },
+            ],
+            createdAt: now,
+            updatedAt: now,
+          });
+          return { ...l, dealId, status: 'converted' as const, updatedAt: now };
+        });
+        return { ...prev, leads: nextLeads, deals: [...newDeals, ...prev.deals] };
+      });
+      pushToast({ type: 'success', title: `Moved ${converted} lead(s) to CRM Pipeline` });
+    },
+    [currentUser, pushToast],
   );
 
   const importMappedLeads = useCallback(
@@ -2446,6 +2626,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       launchScrapingJob,
       ingestLeadQuick,
       ingestStreamedLead,
+      deleteLeads,
+      bulkAssignLeads,
+      bulkTagLeads,
+      toggleLeadDnc,
+      bulkConvertLeadsToPipeline,
+      mergeDuplicateLead,
       importMappedLeads,
       recordScrapingJobSummary,
       createDealFromLead,
@@ -2518,6 +2704,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       launchScrapingJob,
       ingestLeadQuick,
       ingestStreamedLead,
+      deleteLeads,
+      bulkAssignLeads,
+      bulkTagLeads,
+      toggleLeadDnc,
+      bulkConvertLeadsToPipeline,
+      mergeDuplicateLead,
       importMappedLeads,
       recordScrapingJobSummary,
       createDealFromLead,

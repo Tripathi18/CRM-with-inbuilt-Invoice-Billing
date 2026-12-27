@@ -1,13 +1,31 @@
 {
   "manifest_version": 3,
-  "name": "Pathixo GMB Lead Capture",
-  "version": "1.0.0",
-  "description": "Capture Google Business Profile listings directly into Pathixo Revenue OS (zero LLM).",
-  "permissions": ["activeTab", "storage"],
-  "host_permissions": ["https://www.google.com/maps/*", "https://api.pathixo.com/*"],
+  "name": "Pathixo Lead Capture Extension",
+  "version": "2.0.0",
+  "description": "Preferred user-initiated capture for Google Maps, JustDial, IndiaMART & Sulekha results directly into your self-hosted Pathixo Lead Engine.",
+  "permissions": ["activeTab", "storage", "scripting"],
+  "host_permissions": [
+    "https://www.google.com/maps/*",
+    "https://www.justdial.com/*",
+    "https://dir.indiamart.com/*",
+    "https://www.indiamart.com/*",
+    "https://www.sulekha.com/*",
+    "http://127.0.0.1/*",
+    "http://localhost/*"
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Capture Page to Pathixo CRM"
+  },
   "content_scripts": [
     {
-      "matches": ["https://www.google.com/maps/*"],
+      "matches": [
+        "https://www.google.com/maps/*",
+        "https://www.justdial.com/*",
+        "https://dir.indiamart.com/*",
+        "https://www.indiamart.com/*",
+        "https://www.sulekha.com/*"
+      ],
       "js": ["content.js"],
       "run_at": "document_idle"
     }
